@@ -70,5 +70,7 @@ jobs:
           test "${#archive[@]}" -eq 1
           mkdir packaged
           unzip -q "${archive[0]}" -d packaged
+          test -f packaged/README.md
+          test -f packaged/docs/reference.md
           chmod +x packaged/hatch
           packaged/hatch --help >/dev/null

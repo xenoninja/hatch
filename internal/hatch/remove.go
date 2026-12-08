@@ -17,9 +17,13 @@ var terminalInput = func() bool { return isatty.IsTerminal(os.Stdin.Fd()) }
 
 func confirmRemoval(p project, missing, force bool) (bool, error) {
 	if missing {
-		fmt.Printf("Files are missing at %s; record-only removal of %q.\n", p.Location, p.Name)
+		if _, err := fmt.Fprintf(os.Stdout, "Files are missing at %s; record-only removal of %q.\n", p.Location, p.Name); err != nil {
+			return false, err
+		}
 	} else {
-		fmt.Printf("Move %s to trash and end tracking of %q.\n", p.Location, p.Name)
+		if _, err := fmt.Fprintf(os.Stdout, "Move %s to trash and end tracking of %q.\n", p.Location, p.Name); err != nil {
+			return false, err
+		}
 	}
 	if force {
 		return true, nil
@@ -27,7 +31,9 @@ func confirmRemoval(p project, missing, force bool) (bool, error) {
 	if !terminalInput() {
 		return false, fmt.Errorf("noninteractive removal requires --force (confirmation only)")
 	}
-	fmt.Print("Continue? [y/N] ")
+	if _, err := fmt.Fprint(os.Stdout, "Continue? [y/N] "); err != nil {
+		return false, err
+	}
 	answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	if err != nil {
 		return false, fmt.Errorf("confirmation not received: %w", err)
@@ -113,8 +119,8 @@ func (s *store) remove(name string, force bool) error {
 		return err
 	}
 	if !consent {
-		fmt.Println("Removal declined; tracking and files unchanged.")
-		return nil
+		_, err := fmt.Fprintln(os.Stdout, "Removal declined; tracking and files unchanged.")
+		return err
 	}
 	if missing {
 		if _, err := os.Lstat(p.Location); !errors.Is(err, os.ErrNotExist) {
@@ -159,9 +165,11 @@ func (s *store) remove(name string, force bool) error {
 		if err := s.reconcileRemoval(); err != nil {
 			return err
 		}
-		fmt.Printf("Trashed to: %s\n", target)
+		if _, err := fmt.Fprintf(os.Stdout, "Trashed to: %s\n", target); err != nil {
+			return err
+		}
 	}
 	interrupt("after-removal-registry")
-	fmt.Printf("Removed %q.\n", name)
-	return nil
+	_, err = fmt.Fprintf(os.Stdout, "Removed %q.\n", name)
+	return err
 }

@@ -31,32 +31,45 @@ func storageDirectories() (root, experiments string, err error) {
 
 func experimentsDirectory(home string) (string, error) {
 	path := filepath.Join(xdgHome("XDG_CONFIG_HOME", filepath.Join(home, ".config")), "hatch", "config.toml")
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return filepath.Join(home, "experiments"), nil
-	}
-	if err != nil {
+	directory := filepath.Join(home, "experiments")
+	configured := false
+
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("read configuration %s: %w", path, err)
 	}
-	var config struct {
-		ExperimentsDir *string `toml:"experiments_dir"`
+	if err == nil {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if info.Mode()&os.ModeSymlink != 0 && errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("read configuration %s: dangling symlink: %w", path, err)
+			}
+			return "", fmt.Errorf("read configuration %s: %w", path, err)
+		}
+		var config struct {
+			ExperimentsDir *string `toml:"experiments_dir"`
+		}
+		if err := toml.Unmarshal(data, &config); err != nil {
+			return "", fmt.Errorf("configuration %s: %w", path, err)
+		}
+		if config.ExperimentsDir != nil {
+			configured = true
+			directory = *config.ExperimentsDir
+			if strings.HasPrefix(directory, "~/") {
+				directory = home + string(filepath.Separator) + directory[2:]
+			}
+			if !filepath.IsAbs(directory) {
+				return "", fmt.Errorf("configuration %s: experiments_dir must be absolute or begin with ~/", path)
+			}
+		}
 	}
-	if err := toml.Unmarshal(data, &config); err != nil {
-		return "", fmt.Errorf("configuration %s: %w", path, err)
-	}
-	if config.ExperimentsDir == nil {
-		return filepath.Join(home, "experiments"), nil
-	}
-	directory := *config.ExperimentsDir
-	if strings.HasPrefix(directory, "~/") {
-		directory = home + string(filepath.Separator) + directory[2:]
-	}
-	if !filepath.IsAbs(directory) {
-		return "", fmt.Errorf("configuration %s: experiments_dir must be absolute or begin with ~/", path)
-	}
+
 	directory, err = resolveConfiguredDirectory(directory)
 	if err != nil {
-		return "", fmt.Errorf("configuration %s: invalid experiments_dir: %w", path, err)
+		if configured {
+			return "", fmt.Errorf("configuration %s: invalid experiments_dir: %w", path, err)
+		}
+		return "", fmt.Errorf("invalid default experiments directory: %w", err)
 	}
 	return directory, nil
 }

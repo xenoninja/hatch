@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"testing"
 )
 
@@ -60,6 +61,12 @@ func TestHelpAndVersion(t *testing.T) {
 	}
 	for _, args := range [][]string{{"--version"}, {"version"}} {
 		assertPath(t, home, nil, "hatch dev\n", "", args...)
+	}
+	if !strings.Contains(help, "https://github.com/xenoninja/hatch/blob/HEAD/docs/reference.md") {
+		t.Fatalf("help missing HEAD reference URL: %s", help)
+	}
+	if strings.Contains(help, "/blob/main/") {
+		t.Fatalf("help still references /blob/main/: %s", help)
 	}
 	absent(t, filepath.Join(home, ".local"), filepath.Join(home, "experiments"))
 }

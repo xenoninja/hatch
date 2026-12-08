@@ -31,7 +31,7 @@ func assertPath(t *testing.T, home string, controls []string, want, diagnostic s
 func TestPathUnavailableLocation(t *testing.T) {
 	for _, replacement := range []string{"missing", "file"} {
 		t.Run(replacement, func(t *testing.T) {
-			home := t.TempDir()
+			home := resolvedTempDir(t)
 			run(t, home, true, nil, "new", "gone")
 			location := filepath.Join(home, "experiments", "2026-09-14-gone")
 			if err := os.Remove(location); err != nil {
@@ -109,7 +109,7 @@ func TestPathStoredLocations(t *testing.T) {
 func TestPathCreationRecovery(t *testing.T) {
 	for _, point := range []string{"before-directory", "after-directory", "before-registry", "during-registry", "after-registry"} {
 		t.Run(point, func(t *testing.T) {
-			home := t.TempDir()
+			home := resolvedTempDir(t)
 			run(t, home, false, []string{"HATCH_TEST_INTERRUPT=" + point}, "new", "example")
 			location := filepath.Join(home, "experiments", "2026-09-14-example")
 			for i := 0; i < 2; i++ {
@@ -154,7 +154,7 @@ func TestPathPromotionRecovery(t *testing.T) {
 }
 
 func TestPath(t *testing.T) {
-	home := t.TempDir()
+	home := resolvedTempDir(t)
 	run(t, home, true, nil, "new", "tiny-search")
 	assertPath(t, home, nil, filepath.Join(home, "experiments", "2026-09-14-tiny-search")+"\n", "", "path", "tiny-search")
 }

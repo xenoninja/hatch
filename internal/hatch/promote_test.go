@@ -145,7 +145,7 @@ func TestPromotionRelativeTargetAndChangedConfiguration(t *testing.T) {
 }
 
 func TestPromotionCrossFilesystemFailure(t *testing.T) {
-	home := t.TempDir()
+	home := resolvedTempDir(t)
 	run(t, home, true, nil, "new", "example")
 	source := filepath.Join(home, "experiments", "2026-09-14-example")
 	target := filepath.Join(home, "target")
@@ -268,7 +268,7 @@ func TestInterruptedPromotion(t *testing.T) {
 func TestPromotionRejectsUnsafePaths(t *testing.T) {
 	for _, kind := range []string{"directory", "file", "dangling", "dangling-slash", "missing-parent", "inside-experiments", "experiments-alias", "inside-original-source", "missing-source", "source-file", "source-symlink", "empty"} {
 		t.Run(kind, func(t *testing.T) {
-			home := t.TempDir()
+			home := resolvedTempDir(t)
 			run(t, home, true, nil, "new", "example")
 			source := filepath.Join(home, "experiments", "2026-09-14-example")
 			target := filepath.Join(home, "target")
