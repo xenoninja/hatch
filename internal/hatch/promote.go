@@ -153,26 +153,30 @@ func (s *store) promotionTarget(source, target string) (string, error) {
 		return "", err
 	}
 	target = filepath.Join(parent, finalName)
-	targetPath, err := inspectPath(target)
+	targetPaths, err := inspectReservedPaths(target)
 	if err != nil {
 		return "", err
 	}
 	for _, directory := range []string{s.experiments, source} {
-		dirPath, err := inspectPath(directory)
+		dirPaths, err := inspectReservedPaths(directory)
 		if err != nil {
 			return "", err
 		}
-		if len(dirPath.missing) == 0 {
-			if _, err := directoryIdentity(dirPath.path); err != nil {
-				return "", err
+		for _, dirPath := range dirPaths {
+			if len(dirPath.missing) == 0 {
+				if _, err := directoryIdentity(dirPath.path); err != nil {
+					return "", err
+				}
 			}
-		}
-		inside, err := pathWithin(targetPath, dirPath)
-		if err != nil {
-			return "", err
-		}
-		if inside {
-			return "", fmt.Errorf("promotion destination %s must be outside %s", target, dirPath.path)
+			for _, targetPath := range targetPaths {
+				inside, err := pathWithin(targetPath, dirPath)
+				if err != nil {
+					return "", err
+				}
+				if inside {
+					return "", fmt.Errorf("promotion destination %s must be outside %s", target, dirPath.path)
+				}
+			}
 		}
 	}
 	if err := s.guardIndependentLocation(target, ""); err != nil {
