@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/mattn/go-isatty"
@@ -147,41 +148,195 @@ func (s *store) reconcileRemoval() error {
 	return errors.New(uncertainRemoval(name, source, target, trashInfo))
 }
 
-func (s *store) remove(name string, force, trustLegacy bool) error {
-	p, err := s.info(name)
+type removalSnapshot struct {
+	project        project
+	sequence       int64
+	missing        bool
+	hasRecorded    bool
+	recorded       directoryID
+	identity       directoryID
+	trustingLegacy bool
+	registry       directoryID
+}
+
+func (s *store) inspectRemoval(name string, trustLegacy bool) (removalSnapshot, error) {
+	var snap removalSnapshot
+	err := s.db.QueryRow(`SELECT sequence,name,created_date,status,location,device,inode FROM projects WHERE name=?`, name).
+		Scan(&snap.sequence, &snap.project.Name, &snap.project.Date, &snap.project.Status, &snap.project.Location, &snap.project.Device, &snap.project.Inode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return snap, fmt.Errorf("unknown experimental project %q", name)
+	}
 	if err != nil {
-		return err
+		return snap, err
 	}
-	if err := guardUnpromoted(p); err != nil {
-		return err
+	if err := guardUnpromoted(snap.project); err != nil {
+		return snap, err
 	}
-	if err := s.guardIndependentLocation(p.Location, name); err != nil {
-		return err
+	if err := s.guardIndependentLocation(snap.project.Location, name); err != nil {
+		return snap, err
 	}
-	recorded, hasRecorded, err := p.recordedIdentity()
+	recorded, hasRecorded, err := snap.project.recordedIdentity()
 	if err != nil {
-		return err
+		return snap, err
 	}
-	actual, err := directoryIdentity(p.Location)
+	actual, err := directoryIdentity(snap.project.Location)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
-		return err
+		return snap, err
 	}
 	if hasRecorded {
 		if !missing && actual != recorded {
-			return fmt.Errorf("removal refused: directory at %s does not match recorded identity for %q (possible replacement directory); files and tracking unchanged", p.Location, p.Name)
+			return snap, fmt.Errorf("removal refused: directory at %s does not match recorded identity for %q (possible replacement directory); files and tracking unchanged", snap.project.Location, snap.project.Name)
 		}
 		if trustLegacy {
-			return fmt.Errorf("project %q already has a recorded directory identity; --trust-legacy-directory applies only to legacy records", p.Name)
+			return snap, fmt.Errorf("project %q already has a recorded directory identity; --trust-legacy-directory applies only to legacy records", snap.project.Name)
 		}
 	} else if !missing && !trustLegacy {
-		return fmt.Errorf("removal refused: project %q is a legacy record without stored directory identity; inspect %s and re-run with --trust-legacy-directory to trust it for this removal", p.Name, p.Location)
+		return snap, fmt.Errorf("removal refused: project %q is a legacy record without stored directory identity; inspect %s and re-run with --trust-legacy-directory to trust it for this removal", snap.project.Name, snap.project.Location)
 	}
-	identity := actual
+	snap.missing = missing
+	snap.hasRecorded = hasRecorded
+	snap.recorded = recorded
 	if hasRecorded {
-		identity = recorded
+		snap.identity = recorded
+	} else {
+		snap.identity = actual
 	}
-	consent, err := confirmRemoval(p, missing, force, !hasRecorded && !missing && trustLegacy)
+	snap.trustingLegacy = !hasRecorded && !missing && trustLegacy
+	return snap, nil
+}
+
+// Inspect the project under the registry lock, then close both database and
+// advisory lock before awaiting interactive confirmation.
+func prepareRemoval(root, experiments, name string, trustLegacy bool) (removalSnapshot, error) {
+	s, err := openStore(root, experiments, false)
+	if err != nil {
+		return removalSnapshot{}, err
+	}
+	if s == nil {
+		return removalSnapshot{}, fmt.Errorf("unknown experimental project %q", name)
+	}
+	defer s.close()
+	if err := s.reconcile(); err != nil {
+		return removalSnapshot{}, err
+	}
+	snapshot, err := s.inspectRemoval(name, trustLegacy)
+	if err != nil {
+		return removalSnapshot{}, err
+	}
+	snapshot.registry, err = fileIdentity(filepath.Join(root, "hatch.db"))
+	if err != nil {
+		return removalSnapshot{}, err
+	}
+	return snapshot, nil
+}
+
+func (s *store) revalidateRemoval(snapshot removalSnapshot) error {
+	var current removalSnapshot
+	err := s.db.QueryRow(`SELECT sequence,name,created_date,status,location,device,inode FROM projects WHERE name=?`, snapshot.project.Name).
+		Scan(&current.sequence, &current.project.Name, &current.project.Date, &current.project.Status, &current.project.Location, &current.project.Device, &current.project.Inode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("removal target %q changed while awaiting confirmation: project is no longer tracked; confirmation rejected", snapshot.project.Name)
+	}
+	if err != nil {
+		return err
+	}
+	if current.sequence != snapshot.sequence {
+		return fmt.Errorf("removal target %q changed while awaiting confirmation: project was replaced; confirmation rejected", snapshot.project.Name)
+	}
+	if err := guardUnpromoted(current.project); err != nil {
+		return fmt.Errorf("removal target %q changed while awaiting confirmation: %w", snapshot.project.Name, err)
+	}
+	if current.project.Location != snapshot.project.Location || current.project.Date != snapshot.project.Date {
+		return fmt.Errorf("removal target %q changed while awaiting confirmation: project location changed; confirmation rejected", snapshot.project.Name)
+	}
+	if current.project.Status != snapshot.project.Status {
+		return fmt.Errorf("removal target %q changed while awaiting confirmation: status changed from %s to %s; confirmation rejected", snapshot.project.Name, snapshot.project.Status, current.project.Status)
+	}
+	recorded, hasRecorded, err := current.project.recordedIdentity()
+	if err != nil {
+		return fmt.Errorf("removal target %q changed while awaiting confirmation: %w", snapshot.project.Name, err)
+	}
+	if hasRecorded != snapshot.hasRecorded || (hasRecorded && recorded != snapshot.recorded) {
+		return fmt.Errorf("removal target %q changed while awaiting confirmation: recorded directory identity changed; confirmation rejected", snapshot.project.Name)
+	}
+	if snapshot.missing {
+		if _, err := os.Lstat(snapshot.project.Location); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return fmt.Errorf("removal path changed while awaiting confirmation: %s: %w", snapshot.project.Location, err)
+			}
+			return fmt.Errorf("removal path changed while awaiting confirmation: %s", snapshot.project.Location)
+		}
+	} else {
+		actual, err := directoryIdentity(snapshot.project.Location)
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removal path changed while awaiting confirmation (files are now missing): %s", snapshot.project.Location)
+		}
+		if err != nil {
+			return fmt.Errorf("removal path changed while awaiting confirmation: %s: %w", snapshot.project.Location, err)
+		}
+		if actual != snapshot.identity {
+			return fmt.Errorf("removal path changed while awaiting confirmation (directory identity changed; possible replacement directory): %s; files and tracking unchanged", snapshot.project.Location)
+		}
+	}
+	if err := s.guardIndependentLocation(current.project.Location, current.project.Name); err != nil {
+		return err
+	}
+	return nil
+}
+
+func commitInteractiveRemoval(root, experiments string, snapshot removalSnapshot) error {
+	s, err := openStore(root, experiments, false)
+	if err != nil {
+		return err
+	}
+	if s == nil {
+		return fmt.Errorf("removal target %q changed while awaiting confirmation: registry is no longer present; confirmation rejected", snapshot.project.Name)
+	}
+	defer s.close()
+	registry, err := fileIdentity(filepath.Join(root, "hatch.db"))
+	if err != nil {
+		return err
+	}
+	if registry != snapshot.registry {
+		return fmt.Errorf("removal target %q changed while awaiting confirmation: registry changed; confirmation rejected", snapshot.project.Name)
+	}
+	if err := s.reconcile(); err != nil {
+		return err
+	}
+	if err := s.revalidateRemoval(snapshot); err != nil {
+		return err
+	}
+	return s.executeRemoval(snapshot)
+}
+
+func removeProject(root, experiments, name string, force, trustLegacy bool) error {
+	if force {
+		s, err := openStore(root, experiments, false)
+		if err != nil {
+			return err
+		}
+		if s == nil {
+			return fmt.Errorf("unknown experimental project %q", name)
+		}
+		defer s.close()
+		if err := s.reconcile(); err != nil {
+			return err
+		}
+		target, err := s.inspectRemoval(name, trustLegacy)
+		if err != nil {
+			return err
+		}
+		if _, err := confirmRemoval(target.project, target.missing, true, target.trustingLegacy); err != nil {
+			return err
+		}
+		return s.executeRemoval(target)
+	}
+	snapshot, err := prepareRemoval(root, experiments, name, trustLegacy)
+	if err != nil {
+		return err
+	}
+	consent, err := confirmRemoval(snapshot.project, snapshot.missing, false, snapshot.trustingLegacy)
 	if err != nil {
 		return err
 	}
@@ -189,13 +344,19 @@ func (s *store) remove(name string, force, trustLegacy bool) error {
 		_, err := fmt.Fprintln(os.Stdout, "Removal declined; tracking and files unchanged.")
 		return err
 	}
-	if missing {
+	return commitInteractiveRemoval(root, experiments, snapshot)
+}
+
+func (s *store) executeRemoval(target removalSnapshot) error {
+	p := target.project
+	name := p.Name
+	if target.missing {
 		if _, err := os.Lstat(p.Location); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removal path changed: %s; files and tracking unchanged", p.Location)
 		}
 		var recordedPtr *directoryID
-		if hasRecorded {
-			recordedPtr = &recorded
+		if target.hasRecorded {
+			recordedPtr = &target.recorded
 		}
 		if err := s.completeRecordOnlyRemoval(name, p.Location, recordedPtr); err != nil {
 			return err
@@ -205,10 +366,10 @@ func (s *store) remove(name string, force, trustLegacy bool) error {
 		if err != nil {
 			return fmt.Errorf("removal path changed: %s; files and tracking unchanged", p.Location)
 		}
-		if rechecked != identity {
+		if rechecked != target.identity {
 			return fmt.Errorf("removal path changed (possible replacement directory): %s; files and tracking unchanged", p.Location)
 		}
-		if _, err := s.db.Exec(`INSERT INTO pending_removal(singleton,name,source,device,inode) VALUES(1,?,?,?,?)`, name, p.Location, identity.device, identity.inode); err != nil {
+		if _, err := s.db.Exec(`INSERT INTO pending_removal(singleton,name,source,device,inode) VALUES(1,?,?,?,?)`, name, p.Location, target.identity.device, target.identity.inode); err != nil {
 			return err
 		}
 		interrupt("before-trash")
@@ -218,7 +379,7 @@ func (s *store) remove(name string, force, trustLegacy bool) error {
 			return err
 		}
 		interrupt("trash-in-flight")
-		target, err := trashDirectory(p.Location, func(target, info string) error {
+		trashedTarget, err := trashDirectory(p.Location, func(target, info string) error {
 			_, err := s.db.Exec(`UPDATE pending_removal SET target=?,trash_info=? WHERE singleton=1`, target, info)
 			return err
 		})
@@ -232,18 +393,18 @@ func (s *store) remove(name string, force, trustLegacy bool) error {
 			return fmt.Errorf("trash failed; tracking retained: %w", err)
 		}
 		interrupt("after-trash")
-		if _, err := s.db.Exec(`UPDATE pending_removal SET target=? WHERE singleton=1`, target); err != nil {
+		if _, err := s.db.Exec(`UPDATE pending_removal SET target=? WHERE singleton=1`, trashedTarget); err != nil {
 			return err
 		}
 		interrupt("after-trash-receipt")
 		if err := s.reconcileRemoval(); err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(os.Stdout, "Trashed to: %s\n", target); err != nil {
+		if _, err := fmt.Fprintf(os.Stdout, "Trashed to: %s\n", trashedTarget); err != nil {
 			return err
 		}
 	}
 	interrupt("after-removal-registry")
-	_, err = fmt.Fprintf(os.Stdout, "Removed %q.\n", name)
+	_, err := fmt.Fprintf(os.Stdout, "Removed %q.\n", name)
 	return err
 }

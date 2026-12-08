@@ -140,6 +140,9 @@ func Execute(args []string) error {
 	if err != nil {
 		return err
 	}
+	if removing {
+		return removeProject(root, experiments, name, force, trustLegacy)
+	}
 	store, err := openStore(root, experiments, args[0] == "new")
 	if err != nil {
 		return err
@@ -160,9 +163,6 @@ func Execute(args []string) error {
 			return err
 		}
 		return printList(projects)
-	}
-	if removing {
-		return store.remove(name, force, trustLegacy)
 	}
 	var p project
 	if args[0] == "new" {

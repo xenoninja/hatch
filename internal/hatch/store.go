@@ -412,6 +412,15 @@ func directoryIdentity(path string) (directoryID, error) {
 	return directoryID{fmt.Sprint(stat.Dev), fmt.Sprint(stat.Ino)}, nil
 }
 
+func fileIdentity(path string) (directoryID, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return directoryID{}, err
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	return directoryID{fmt.Sprint(stat.Dev), fmt.Sprint(stat.Ino)}, nil
+}
+
 func (s *store) create(name, date string) (project, error) {
 	p := project{Name: name, Date: date, Status: "active", Location: filepath.Join(s.experiments, date+"-"+name)}
 	var count int

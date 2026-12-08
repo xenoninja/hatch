@@ -133,10 +133,21 @@ func TestRemovePostCommitAndDeclineStdoutFailures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer s.close()
 			p, err := s.create("example", "2026-09-14")
+			s.close()
 			if err != nil {
 				t.Fatal(err)
+			}
+			checkInfo := func(name string) (project, error) {
+				st, err := openStore(root, experiments, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st == nil {
+					t.Fatal("registry disappeared")
+				}
+				defer st.close()
+				return st.info(name)
 			}
 
 			origStdout := os.Stdout
@@ -174,11 +185,11 @@ func TestRemovePostCommitAndDeclineStdoutFailures(t *testing.T) {
 					os.Stdout = unwritable
 					return target, nil
 				}
-				if err := s.remove("example", true, false); err == nil {
+				if err := removeProject(root, experiments, "example", true, false); err == nil {
 					t.Fatal("expected stdout write error on Trashed to line")
 				}
 				// Committed removal must remain intact.
-				if _, err := s.info("example"); err == nil {
+				if _, err := checkInfo("example"); err == nil {
 					t.Fatal("expected project to remain untracked after committed removal")
 				}
 				absent(t, p.Location)
@@ -194,10 +205,10 @@ func TestRemovePostCommitAndDeclineStdoutFailures(t *testing.T) {
 						os.Stdout = unwritable
 					}
 				}
-				if err := s.remove("example", true, false); err == nil {
+				if err := removeProject(root, experiments, "example", true, false); err == nil {
 					t.Fatal("expected stdout write error on Removed line")
 				}
-				if _, err := s.info("example"); err == nil {
+				if _, err := checkInfo("example"); err == nil {
 					t.Fatal("expected project to remain untracked after committed removal")
 				}
 				absent(t, p.Location)
@@ -220,10 +231,10 @@ func TestRemovePostCommitAndDeclineStdoutFailures(t *testing.T) {
 					return true
 				}
 				// Prompt write fails before reading stdin; project stays intact.
-				if err := s.remove("example", false, false); err == nil {
+				if err := removeProject(root, experiments, "example", false, false); err == nil {
 					t.Fatal("expected stdout write error on confirmation prompt")
 				}
-				if _, err := s.info("example"); err != nil {
+				if _, err := checkInfo("example"); err != nil {
 					t.Fatalf("expected project to remain tracked: %v", err)
 				}
 			case "declined-line":
@@ -258,10 +269,10 @@ func TestRemovePostCommitAndDeclineStdoutFailures(t *testing.T) {
 					inW.WriteString("n\n")
 					inW.Close()
 				}()
-				if err := s.remove("example", false, false); err == nil {
+				if err := removeProject(root, experiments, "example", false, false); err == nil {
 					t.Fatal("expected stdout write error on declined line")
 				}
-				if _, err := s.info("example"); err != nil {
+				if _, err := checkInfo("example"); err != nil {
 					t.Fatalf("expected project to remain tracked after decline: %v", err)
 				}
 			}
