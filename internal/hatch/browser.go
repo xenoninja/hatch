@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -186,16 +190,193 @@ func validateBrowserCandidate(root, experiments string, candidate browserCandida
 	return err == nil && info.IsDir(), false, nil
 }
 
+var errBrowserInterrupted = errors.New("browser interrupted")
+
+var browserTerminationSignals = []os.Signal{
+	syscall.SIGTERM,
+	syscall.SIGINT,
+	syscall.SIGHUP,
+	syscall.SIGQUIT,
+}
+
+// Watch catchable termination signals while the picker owns raw terminal state,
+// waking poll(2) through a private pipe without modifying stdin flags or leaving
+// a reader goroutine behind.
+type browserSignals struct {
+	ch      chan os.Signal
+	stop    chan struct{}
+	done    chan struct{}
+	wakeR   *os.File
+	wakeW   *os.File
+	wakeFD  int
+	caught  atomic.Int32
+	stopped bool
+}
+
+func watchBrowserSignals() (*browserSignals, error) {
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	var watched []os.Signal
+	for _, sig := range browserTerminationSignals {
+		if !signal.Ignored(sig) {
+			watched = append(watched, sig)
+		}
+	}
+	s := &browserSignals{
+		ch:     make(chan os.Signal, 1),
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+		wakeR:  wakeR,
+		wakeW:  wakeW,
+		wakeFD: int(wakeR.Fd()),
+	}
+	if len(watched) > 0 {
+		signal.Notify(s.ch, watched...)
+	}
+	go func() {
+		defer close(s.done)
+		select {
+		case sig := <-s.ch:
+			if num, ok := sig.(syscall.Signal); ok {
+				s.caught.Store(int32(num))
+			}
+			_, _ = s.wakeW.Write([]byte{0})
+		case <-s.stop:
+		}
+	}()
+	return s, nil
+}
+
+func (s *browserSignals) signal() syscall.Signal {
+	return syscall.Signal(s.caught.Load())
+}
+
+func (s *browserSignals) close() syscall.Signal {
+	if s.stopped {
+		return s.signal()
+	}
+	s.stopped = true
+	signal.Stop(s.ch)
+	close(s.stop)
+	<-s.done
+	_ = s.wakeW.Close()
+	_ = s.wakeR.Close()
+	if sig := s.signal(); sig != 0 {
+		return sig
+	}
+	select {
+	case sig := <-s.ch:
+		if num, ok := sig.(syscall.Signal); ok {
+			s.caught.Store(int32(num))
+			return num
+		}
+	default:
+	}
+	return 0
+}
+
+func terminateBySignal(sig syscall.Signal) {
+	_ = unix.Kill(os.Getpid(), sig)
+	// Signal delivery in a multi-threaded process can occur on another thread
+	// right after Kill returns; wait so callers cannot print stdout or exit 0/1.
+	time.Sleep(time.Second)
+	os.Exit(128 + int(sig))
+}
+
+func pollBrowserInput(fd, wakeFD int, timeout time.Duration) (ready, interrupted bool, err error) {
+	fds := []unix.PollFd{
+		{Fd: int32(fd), Events: unix.POLLIN},
+		{Fd: int32(wakeFD), Events: unix.POLLIN},
+	}
+	var deadline time.Time
+	if timeout >= 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	for {
+		ms := -1
+		if timeout >= 0 {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return false, false, nil
+			}
+			ms = int((remaining + time.Millisecond - 1) / time.Millisecond)
+		}
+		fds[0].Revents = 0
+		fds[1].Revents = 0
+		n, err := unix.Poll(fds, ms)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return false, false, err
+		}
+		if n == 0 {
+			return false, false, nil
+		}
+		if fds[1].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+			return false, true, nil
+		}
+		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+			return true, false, nil
+		}
+	}
+}
+
+type browserInput struct {
+	fd   int
+	sigs *browserSignals
+}
+
+func (r browserInput) Read(p []byte) (int, error) {
+	for {
+		if r.sigs.signal() != 0 {
+			return 0, errBrowserInterrupted
+		}
+		ready, interrupted, err := pollBrowserInput(r.fd, r.sigs.wakeFD, -1)
+		if err != nil {
+			return 0, err
+		}
+		if interrupted || r.sigs.signal() != 0 {
+			return 0, errBrowserInterrupted
+		}
+		if !ready {
+			continue
+		}
+		n, err := unix.Read(r.fd, p)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				continue
+			}
+			return 0, err
+		}
+		if n == 0 {
+			return 0, io.EOF
+		}
+		return n, nil
+	}
+}
+
 func runBrowser(root, experiments string, candidates []browserCandidate) (destination string, err error) {
-	fd := int(os.Stdin.Fd())
-	state, err := term.MakeRaw(fd)
+	sigs, err := watchBrowserSignals()
 	if err != nil {
 		return "", err
 	}
+	fd := int(os.Stdin.Fd())
+	var state *term.State
 	view := browserView{}
 	defer func() {
-		clearErr := view.clear()
-		restoreErr := term.Restore(fd, state)
+		var clearErr, restoreErr error
+		if state != nil {
+			clearErr = view.clear()
+			restoreErr = term.Restore(fd, state)
+		}
+		if sig := sigs.close(); sig != 0 {
+			destination = ""
+			terminateBySignal(sig)
+			return
+		}
 		if err == nil {
 			err = clearErr
 		}
@@ -203,10 +384,20 @@ func runBrowser(root, experiments string, candidates []browserCandidate) (destin
 			err = restoreErr
 		}
 	}()
+	if sigs.signal() != 0 {
+		return "", nil
+	}
+	state, err = term.MakeRaw(fd)
+	if err != nil {
+		return "", err
+	}
+	if sigs.signal() != 0 {
+		return "", nil
+	}
 	selected := 0
 	query := ""
 	matches := matchBrowserCandidates(candidates, query)
-	reader := bufio.NewReader(os.Stdin)
+	reader := bufio.NewReader(browserInput{fd: fd, sigs: sigs})
 	diagnostic := ""
 	if _, err := io.WriteString(os.Stderr, "\r\n"); err != nil {
 		return "", err
@@ -215,9 +406,18 @@ func runBrowser(root, experiments string, candidates []browserCandidate) (destin
 		return "", err
 	}
 	for {
-		key, err := readBrowserKey(reader)
+		if sigs.signal() != 0 {
+			return "", nil
+		}
+		key, err := readBrowserKey(reader, fd, sigs)
 		if err != nil {
+			if errors.Is(err, errBrowserInterrupted) {
+				return "", nil
+			}
 			return "", err
+		}
+		if sigs.signal() != 0 {
+			return "", nil
 		}
 		previousQuery := query
 		refresh := false
@@ -246,6 +446,9 @@ func runBrowser(root, experiments string, candidates []browserCandidate) (destin
 			if err != nil {
 				return "", err
 			}
+			if sigs.signal() != 0 {
+				return "", nil
+			}
 			if changed {
 				diagnostic = "Selected project changed while browsing; review results and press Enter again"
 				refresh = true
@@ -270,6 +473,9 @@ func runBrowser(root, experiments string, candidates []browserCandidate) (destin
 			if err != nil {
 				return "", err
 			}
+			if sigs.signal() != 0 {
+				return "", nil
+			}
 			if len(candidates) == 0 {
 				if err := view.clear(); err != nil {
 					return "", err
@@ -285,13 +491,16 @@ func runBrowser(root, experiments string, candidates []browserCandidate) (destin
 				diagnostic = ""
 			}
 		}
+		if sigs.signal() != 0 {
+			return "", nil
+		}
 		if err := view.draw(matches, selected, query, diagnostic); err != nil {
 			return "", err
 		}
 	}
 }
 
-func readBrowserKey(reader *bufio.Reader) (rune, error) {
+func readBrowserKey(reader *bufio.Reader, fd int, sigs *browserSignals) (rune, error) {
 	key, _, err := reader.ReadRune()
 	if err != nil {
 		return 0, err
@@ -302,11 +511,19 @@ func readBrowserKey(reader *bufio.Reader) (rune, error) {
 	// A lone Escape cancels; terminal cursor keys start with Escape followed
 	// immediately by CSI or SS3. Bound the wait so Escape never needs Enter.
 	readNext := func() (byte, bool, error) {
+		if sigs.signal() != 0 {
+			return 0, false, errBrowserInterrupted
+		}
 		if reader.Buffered() == 0 {
-			fds := []unix.PollFd{{Fd: int32(os.Stdin.Fd()), Events: unix.POLLIN}}
-			n, err := unix.Poll(fds, 50)
-			if err != nil || n == 0 {
+			ready, interrupted, err := pollBrowserInput(fd, sigs.wakeFD, 50*time.Millisecond)
+			if err != nil {
 				return 0, false, err
+			}
+			if interrupted || sigs.signal() != 0 {
+				return 0, false, errBrowserInterrupted
+			}
+			if !ready {
+				return 0, false, nil
 			}
 		}
 		key, err := reader.ReadByte()
