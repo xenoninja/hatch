@@ -62,27 +62,6 @@ func (s *store) reconcilePromotion() error {
 	return fmt.Errorf("uncertain interrupted promotion of %q: %s -> %s; files preserved, mutations blocked (pending evidence in registry); manual investigation required", name, source, target)
 }
 
-// Resolve existing ancestors even when the configured experiments directory is
-// absent. Lexical prefix checks alone would allow symlink aliases to bypass it.
-func resolveDirectory(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err == nil {
-		return resolved, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	if _, linkErr := os.Lstat(path); !errors.Is(linkErr, os.ErrNotExist) {
-		return "", err
-	}
-	parent := filepath.Dir(path)
-	if parent == path {
-		return "", err
-	}
-	resolved, err = resolveDirectory(parent)
-	return filepath.Join(resolved, filepath.Base(path)), err
-}
-
 func within(path, directory string) bool {
 	relative, err := filepath.Rel(directory, path)
 	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
@@ -121,34 +100,23 @@ func (s *store) promotionTarget(source, target string) (string, error) {
 	}
 	target = filepath.Join(parent, finalName)
 	for _, directory := range []string{s.experiments, source} {
-		resolved, err := resolveDirectory(directory)
+		resolvedPaths, err := resolveReservedPaths(directory)
 		if err != nil {
 			return "", err
 		}
-		inside := within(target, resolved)
-		// Identity comparisons also catch case aliases on case-insensitive volumes
-		// (EvalSymlinks does not canonicalize the spelling of directory entries).
-		forbidden, err := directoryIdentity(resolved)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-		if err == nil {
-			for ancestor := parent; ; ancestor = filepath.Dir(ancestor) {
-				identity, err := directoryIdentity(ancestor)
+		for _, resolved := range resolvedPaths {
+			inside := within(target, resolved)
+			if !inside {
+				// Identity comparisons also catch case aliases on case-insensitive volumes
+				// (EvalSymlinks does not canonicalize the spelling of directory entries).
+				inside, err = withinByDirectoryIdentity(parent, resolved)
 				if err != nil {
 					return "", err
 				}
-				if identity == forbidden {
-					inside = true
-					break
-				}
-				if ancestor == filepath.Dir(ancestor) {
-					break
-				}
 			}
-		}
-		if inside {
-			return "", fmt.Errorf("promotion destination %s must be outside %s", target, resolved)
+			if inside {
+				return "", fmt.Errorf("promotion destination %s must be outside %s", target, resolved)
+			}
 		}
 	}
 	if err := s.guardIndependentLocation(target, ""); err != nil {
