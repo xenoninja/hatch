@@ -8,9 +8,23 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
-var isCaseInsensitiveDir = directoryCaseInsensitive
+type filenameSemantics struct {
+	caseInsensitive          bool
+	normalizationInsensitive bool
+}
+
+var conservativeFilenameSemantics = filenameSemantics{
+	caseInsensitive:          true,
+	normalizationInsensitive: true,
+}
+
+var dirFilenameSemantics = directoryFilenameSemantics
 
 type resolvedPath struct {
 	path         string
@@ -98,9 +112,9 @@ func (s *store) guardIndependentLocation(location, exceptName string) error {
 	return nil
 }
 
-// pathWithin reports whether a is equal to or inside b, accounting for symlink
-// and case-aliased existing parents as well as volume case-sensitivity for
-// missing path components.
+// pathWithin reports whether a is equal to or inside b, accounting for symlink,
+// case, and normalization-aliased existing parents as well as volume filename
+// semantics for missing path components.
 func pathWithin(a, b resolvedPath) (bool, error) {
 	if len(b.missing) == 0 {
 		if within(a.existing, b.existing) {
@@ -137,62 +151,129 @@ func pathWithin(a, b resolvedPath) (bool, error) {
 			continue
 		}
 		exact = false
-		if !strings.EqualFold(got, want) {
+		if !componentsMatch(got, want, conservativeFilenameSemantics) {
 			return false, nil
 		}
 	}
 	if exact {
 		return true, nil
 	}
-	return isCaseInsensitiveDir(a.existing)
+	sem, err := dirFilenameSemantics(a.existing)
+	if err != nil {
+		return false, err
+	}
+	for i, want := range b.missing {
+		if !componentsMatch(a.missing[i], want, sem) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
-// probeDirectoryCaseInsensitive performs a strictly read-only probe of existing
-// entries on the same filesystem to infer whether dir uses case-insensitive
-// filename matching. It never creates, modifies, or deletes files.
-func probeDirectoryCaseInsensitive(dir string) (bool, error) {
+func componentsMatch(a, b string, sem filenameSemantics) bool {
+	if a == b {
+		return true
+	}
+	if !sem.caseInsensitive && !sem.normalizationInsensitive {
+		return false
+	}
+	if !utf8.ValidString(a) || !utf8.ValidString(b) {
+		if !sem.caseInsensitive {
+			return false
+		}
+		return equalFoldASCII(a, b)
+	}
+	if sem.normalizationInsensitive {
+		a = norm.NFD.String(a)
+		b = norm.NFD.String(b)
+		if a == b {
+			return true
+		}
+	}
+	if sem.caseInsensitive {
+		// Unicode Standard D145 canonical caseless matching when
+		// normalization-insensitive: NFD(toCasefold(NFD(x))). Full case
+		// folding covers multi-character mappings such as ß <-> ss.
+		folder := cases.Fold()
+		a = folder.String(a)
+		b = folder.String(b)
+		if sem.normalizationInsensitive {
+			a = norm.NFD.String(a)
+			b = norm.NFD.String(b)
+		}
+		return a == b
+	}
+	return false
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+// probeDirectoryEquivalence performs a strictly read-only probe of existing
+// entries on the same filesystem to infer whether transform(name) resolves to
+// the same entry as name. It never creates, modifies, or deletes files.
+func probeDirectoryEquivalence(dir string, transform func(string) (string, bool)) (equivalent bool, known bool, err error) {
 	dirInfo, err := os.Lstat(dir)
 	if err != nil {
-		return false, fmt.Errorf("inspect %s: %w", dir, err)
+		return false, false, fmt.Errorf("inspect %s: %w", dir, err)
 	}
-	if result, ok, err := probeEntriesInDirectory(dir); err != nil {
-		return false, err
+	if result, ok, err := probeEntriesEquivalence(dir, transform); err != nil {
+		return false, false, err
 	} else if ok {
-		return result, nil
+		return result, true, nil
 	}
 	for current, currentInfo := dir, dirInfo; ; {
 		parent := filepath.Dir(current)
 		if parent == current {
-			return false, nil
+			return false, false, nil
 		}
 		parentInfo, err := os.Lstat(parent)
 		if err != nil {
 			if errors.Is(err, os.ErrPermission) {
-				return false, nil
+				return false, false, nil
 			}
-			return false, fmt.Errorf("inspect %s: %w", parent, err)
+			return false, false, fmt.Errorf("inspect %s: %w", parent, err)
 		}
 		if !sameDevice(currentInfo, parentInfo) {
-			return false, nil
+			return false, false, nil
 		}
-		if alt, ok := toggleNameCase(filepath.Base(current)); ok {
+		if alt, ok := transform(filepath.Base(current)); ok {
 			altPath := filepath.Join(parent, alt)
 			altInfo, err := os.Lstat(altPath)
 			if err == nil {
 				// Directories cannot be hard-linked on POSIX filesystems,
 				// and Lstat does not follow symlinks.
-				return os.SameFile(currentInfo, altInfo), nil
+				return os.SameFile(currentInfo, altInfo), true, nil
 			}
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-				return false, nil
+			if errors.Is(err, os.ErrNotExist) {
+				return false, true, nil
 			}
-			return false, fmt.Errorf("inspect %s: %w", altPath, err)
+			if errors.Is(err, os.ErrPermission) {
+				return false, false, nil
+			}
+			return false, false, fmt.Errorf("inspect %s: %w", altPath, err)
 		}
 		current, currentInfo = parent, parentInfo
 	}
 }
 
-func probeEntriesInDirectory(dir string) (caseInsensitive bool, known bool, err error) {
+func probeEntriesEquivalence(dir string, transform func(string) (string, bool)) (equivalent bool, known bool, err error) {
 	f, err := os.Open(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
@@ -204,7 +285,7 @@ func probeEntriesInDirectory(dir string) (caseInsensitive bool, known bool, err 
 	for {
 		names, readErr := f.Readdirnames(64)
 		for _, name := range names {
-			alt, ok := toggleNameCase(name)
+			alt, ok := transform(name)
 			if !ok {
 				continue
 			}
@@ -256,6 +337,19 @@ func toggleNameCase(name string) (string, bool) {
 		return "", false
 	}
 	return string(buf), true
+}
+
+func toggleNameNormalization(name string) (string, bool) {
+	if !utf8.ValidString(name) {
+		return "", false
+	}
+	if nfd := norm.NFD.String(name); nfd != name {
+		return nfd, true
+	}
+	if nfc := norm.NFC.String(name); nfc != name {
+		return nfc, true
+	}
+	return "", false
 }
 
 func sameDevice(a, b os.FileInfo) bool {
