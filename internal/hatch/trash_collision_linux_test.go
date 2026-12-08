@@ -22,10 +22,11 @@ func TestLinuxTrashNeverOverwritesConcurrentEntry(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(source, "keep"), []byte("project contents"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			var occupied string
+			var occupied, infoPath string
 			_, err := nativeTrash(source, func(target, info string) error {
+				infoPath = trashInfoPath(target)
 				if collision == "metadata" {
-					occupied = filepath.Join(filepath.Dir(filepath.Dir(target)), "info", filepath.Base(target)+".trashinfo")
+					occupied = infoPath
 				} else {
 					if err := os.Mkdir(target, 0700); err != nil {
 						return err
@@ -37,9 +38,16 @@ func TestLinuxTrashNeverOverwritesConcurrentEntry(t *testing.T) {
 			if !errors.Is(err, os.ErrExist) {
 				t.Fatalf("expected exclusive collision failure, got %v", err)
 			}
+			var preMove preMoveTrashError
+			if !errors.As(err, &preMove) {
+				t.Fatalf("expected verified pre-move failure, got %T: %v", err, err)
+			}
 			data, err := os.ReadFile(occupied)
 			if err != nil || string(data) != "other client's entry" {
 				t.Fatalf("overwrote trash: %q %v", data, err)
+			}
+			if collision == "payload" {
+				absent(t, infoPath)
 			}
 			data, err = os.ReadFile(filepath.Join(source, "keep"))
 			if err != nil || string(data) != "project contents" {
