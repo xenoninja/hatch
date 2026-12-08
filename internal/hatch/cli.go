@@ -23,8 +23,10 @@ Commands:
   hatch cd <name>                     Enter a project (requires shell integration)
   hatch shell-init <bash|zsh|fish>    Print shell initialization code
   hatch status <name> <status>        Update progress without changing files
-  hatch promote <name> <target-path>  Move a project out of experiments
-  hatch remove <name> [--force]       Move to trash and stop tracking
+  hatch promote <name> <target-path> [--trust-legacy-directory]
+                                      Move a project out of experiments
+  hatch remove <name> [--force] [--trust-legacy-directory]
+                                      Move to trash and stop tracking
   hatch help                          Show this help
   hatch --version                     Show version (also: hatch version)
 
@@ -40,6 +42,10 @@ Statuses:
 
   Switch freely between these. Promoted projects stay listed, but cannot
   be changed or removed through Hatch.
+
+  --trust-legacy-directory allows one-time promotion or removal of a legacy
+  record created before directory identity tracking; it never overrides a
+  recorded identity mismatch.
 
 Path lookup fails with an error on stderr and no stdout if the name is
 unknown, the location is unavailable, or recovery is uncertain.
@@ -65,7 +71,7 @@ func Execute(args []string) error {
 	}
 	var usage string
 	var wantArgs int
-	var listing, changingStatus, promoting, removing, force bool
+	var listing, changingStatus, promoting, removing, force, trustLegacy bool
 	switch args[0] {
 	case "help", "--help", "-h":
 		if len(args) != 1 {
@@ -88,22 +94,35 @@ func Execute(args []string) error {
 	case "status":
 		usage, wantArgs, changingStatus = "status <name> <status>", 3, true
 	case "promote":
-		usage, wantArgs, promoting = "promote <name> <target-path>", 3, true
-	case "remove":
-		usage, wantArgs, removing = "remove <name> [--force]", 2, true
-		if len(args) == 3 {
-			if args[1] == "--force" {
-				args = []string{"remove", args[2]}
-				force = true
-			} else if args[2] == "--force" {
-				args = args[:2]
-				force = true
+		usage, wantArgs, promoting = "promote <name> <target-path> [--trust-legacy-directory]", 3, true
+		filtered := []string{args[0]}
+		for _, arg := range args[1:] {
+			if arg == "--trust-legacy-directory" && !trustLegacy {
+				trustLegacy = true
+				continue
 			}
+			filtered = append(filtered, arg)
 		}
+		args = filtered
+	case "remove":
+		usage, wantArgs, removing = "remove <name> [--force] [--trust-legacy-directory]", 2, true
+		filtered := []string{args[0]}
+		for _, arg := range args[1:] {
+			if arg == "--force" && !force {
+				force = true
+				continue
+			}
+			if arg == "--trust-legacy-directory" && !trustLegacy {
+				trustLegacy = true
+				continue
+			}
+			filtered = append(filtered, arg)
+		}
+		args = filtered
 	default:
 		return fmt.Errorf("unknown command %q\nRun 'hatch help' for available commands and examples.", args[0])
 	}
-	if !force && len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+	if !force && !trustLegacy && len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
 		fmt.Printf("hatch %s\n\n%s", version(), help)
 		return nil
 	}
@@ -143,13 +162,13 @@ func Execute(args []string) error {
 		return printList(projects)
 	}
 	if removing {
-		return store.remove(name, force)
+		return store.remove(name, force, trustLegacy)
 	}
 	var p project
 	if args[0] == "new" {
 		p, err = store.create(name, now().In(time.Local).Format("2006-01-02"))
 	} else if promoting {
-		p, err = store.promote(name, args[2])
+		p, err = store.promote(name, args[2], trustLegacy)
 	} else if changingStatus {
 		p, err = store.changeStatus(name, args[2])
 	} else {
