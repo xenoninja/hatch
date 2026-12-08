@@ -32,7 +32,7 @@ func (s *store) changeStatus(name, status string) (project, error) {
 		return p, err
 	}
 	defer tx.Rollback()
-	err = tx.QueryRow(`SELECT name,created_date,status,location FROM projects WHERE name=?`, name).Scan(&p.Name, &p.Date, &p.Status, &p.Location)
+	err = tx.QueryRow(`SELECT name,created_date,status,location,device,inode FROM projects WHERE name=?`, name).Scan(&p.Name, &p.Date, &p.Status, &p.Location, &p.Device, &p.Inode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, fmt.Errorf("unknown experimental project %q", name)
 	}

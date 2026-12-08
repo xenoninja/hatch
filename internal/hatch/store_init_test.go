@@ -80,6 +80,13 @@ func assertFullSchema(t *testing.T, path string) {
 	if hasTrashInfo != 1 {
 		t.Fatalf("pending_removal missing trash_info column")
 	}
+	var identityCols int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('projects') WHERE name IN ('device','inode')`).Scan(&identityCols); err != nil {
+		t.Fatal(err)
+	}
+	if identityCols != 2 {
+		t.Fatalf("projects missing device/inode columns: got %d", identityCols)
+	}
 }
 
 func TestInspectionInitializesEmptyAndPartialDatabases(t *testing.T) {
@@ -296,14 +303,17 @@ func TestInterruptedSchemaInitializationAndMigration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var hasTrashInfo int
+		var hasTrashInfo, identityCols int
 		err = db.QueryRow(`SELECT count(*) FROM pragma_table_info('pending_removal') WHERE name='trash_info'`).Scan(&hasTrashInfo)
+		if err == nil {
+			err = db.QueryRow(`SELECT count(*) FROM pragma_table_info('projects') WHERE name IN ('device','inode')`).Scan(&identityCols)
+		}
 		db.Close()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if hasTrashInfo != 0 {
-			t.Fatalf("uncommitted trash_info migration persisted")
+		if hasTrashInfo != 0 || identityCols != 0 {
+			t.Fatalf("uncommitted column migrations persisted: trash_info=%d identity=%d", hasTrashInfo, identityCols)
 		}
 		// Retrying completes migration atomically and preserves pending removal evidence.
 		contains(t, run(t, home, false, nil, "list"), "uncertain interrupted removal", "rem", source)

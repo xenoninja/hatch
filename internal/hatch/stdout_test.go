@@ -174,7 +174,7 @@ func TestRemovePostCommitAndDeclineStdoutFailures(t *testing.T) {
 					os.Stdout = unwritable
 					return target, nil
 				}
-				if err := s.remove("example", true); err == nil {
+				if err := s.remove("example", true, false); err == nil {
 					t.Fatal("expected stdout write error on Trashed to line")
 				}
 				// Committed removal must remain intact.
@@ -194,7 +194,7 @@ func TestRemovePostCommitAndDeclineStdoutFailures(t *testing.T) {
 						os.Stdout = unwritable
 					}
 				}
-				if err := s.remove("example", true); err == nil {
+				if err := s.remove("example", true, false); err == nil {
 					t.Fatal("expected stdout write error on Removed line")
 				}
 				if _, err := s.info("example"); err == nil {
@@ -220,7 +220,7 @@ func TestRemovePostCommitAndDeclineStdoutFailures(t *testing.T) {
 					return true
 				}
 				// Prompt write fails before reading stdin; project stays intact.
-				if err := s.remove("example", false); err == nil {
+				if err := s.remove("example", false, false); err == nil {
 					t.Fatal("expected stdout write error on confirmation prompt")
 				}
 				if _, err := s.info("example"); err != nil {
@@ -258,7 +258,7 @@ func TestRemovePostCommitAndDeclineStdoutFailures(t *testing.T) {
 					inW.WriteString("n\n")
 					inW.Close()
 				}()
-				if err := s.remove("example", false); err == nil {
+				if err := s.remove("example", false, false); err == nil {
 					t.Fatal("expected stdout write error on declined line")
 				}
 				if _, err := s.info("example"); err != nil {

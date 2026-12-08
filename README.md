@@ -97,8 +97,8 @@ Names use lowercase letters or digits separated by single hyphens, such as `tiny
 | `hatch cd <name>` | Enter the project in your current shell (requires setup below). |
 | `hatch shell-init <bash\|zsh\|fish>` | Print optional shell initialization code. |
 | `hatch status <name> <status>` | Mark a project `active`, `completed`, or `abandoned`. |
-| `hatch promote <name> <target-path>` | Move a project to an exact destination outside experiments. |
-| `hatch remove <name>` | Move a project to trash and stop tracking it. |
+| `hatch promote <name> <target-path>` | Move a project to an exact destination outside experiments (`--trust-legacy-directory` for legacy records). |
+| `hatch remove <name>` | Move a project to trash and stop tracking it (`--force`, `--trust-legacy-directory`). |
 
 `hatch path <name>` prints the unquoted path followed by a newline. Invalid or unknown names, missing or non-directory locations, and uncertain recovery fail with a nonzero exit status, a diagnostic on stderr, and no stdout. See the [path lookup reference](docs/reference.md#path-lookup).
 
@@ -165,9 +165,11 @@ Hatch stores its registry at `~/.local/share/hatch/hatch.db` and respects `XDG_C
 ## Your files come first
 
 - Existing destinations are never overwritten or merged.
+- Hatch persists each created project directory's device/inode identity and checks it before promotion, trashing (including after confirmation), and recovery. Replacement directories at a tracked path are left untouched.
+- Existing registries upgrade compatibly without guessing directory identity. For legacy records created before identity tracking, pass `--trust-legacy-directory` once after inspecting the directory to allow promotion or trash removal. It never overrides a recorded identity mismatch.
 - Promotion requires an existing parent directory and a destination on the **same filesystem** as the experiment.
 - Removal uses native trash. On Linux, only home trash on the **same filesystem** is supported; unsupported or unsafe trash locations cause an error, not permanent deletion.
-- `hatch remove --force` skips confirmation only—not safety checks. If files are already missing, removal only clears the tracking record.
+- `hatch remove --force` skips confirmation only—never identity, lifecycle, path, trash, or recovery checks. If files are already missing, removal only clears the tracking record (for both current and legacy records).
 - Interrupted operations are recovered when their outcome can be verified. If the outcome is uncertain, Hatch preserves the evidence and stops for manual investigation. Don't delete the registry to bypass a recovery error.
 
 Hatch has no restore command. See the [reference](docs/reference.md) for platform requirements and detailed recovery behavior.

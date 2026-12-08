@@ -15,9 +15,13 @@ var trashDirectory = nativeTrash
 
 var terminalInput = func() bool { return isatty.IsTerminal(os.Stdin.Fd()) }
 
-func confirmRemoval(p project, missing, force bool) (bool, error) {
+func confirmRemoval(p project, missing, force, trustingLegacy bool) (bool, error) {
 	if missing {
 		if _, err := fmt.Fprintf(os.Stdout, "Files are missing at %s; record-only removal of %q.\n", p.Location, p.Name); err != nil {
+			return false, err
+		}
+	} else if trustingLegacy {
+		if _, err := fmt.Fprintf(os.Stdout, "Move %s to trash and end tracking of %q (legacy record: trusting current directory without stored identity).\n", p.Location, p.Name); err != nil {
 			return false, err
 		}
 	} else {
@@ -43,13 +47,51 @@ func confirmRemoval(p project, missing, force bool) (bool, error) {
 }
 
 // Deleting the record and its intent is atomic, including record-only removal.
-func (s *store) completeRemoval(name, source string) error {
+func (s *store) completeRemoval(name, source string, expected directoryID) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec(`DELETE FROM projects WHERE name=? AND location=? AND status IN ('active','completed','abandoned')`, name, source)
+	result, err := tx.Exec(
+		`DELETE FROM projects WHERE name=? AND location=? AND status IN ('active','completed','abandoned') AND ((device=? AND inode=?) OR (device IS NULL AND inode IS NULL))`,
+		name, source, expected.device, expected.inode,
+	)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return fmt.Errorf("removal registry identity changed for %q; pending evidence preserved", name)
+	}
+	if _, err := tx.Exec(`DELETE FROM pending_removal WHERE singleton=1`); err != nil {
+		return err
+	}
+	interrupt("during-removal-registry")
+	return tx.Commit()
+}
+
+func (s *store) completeRecordOnlyRemoval(name, source string, recorded *directoryID) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var result sql.Result
+	if recorded != nil {
+		result, err = tx.Exec(
+			`DELETE FROM projects WHERE name=? AND location=? AND status IN ('active','completed','abandoned') AND device=? AND inode=?`,
+			name, source, recorded.device, recorded.inode,
+		)
+	} else {
+		result, err = tx.Exec(
+			`DELETE FROM projects WHERE name=? AND location=? AND status IN ('active','completed','abandoned') AND device IS NULL AND inode IS NULL`,
+			name, source,
+		)
+	}
 	if err != nil {
 		return err
 	}
@@ -78,6 +120,13 @@ func (s *store) reconcileRemoval() error {
 	if err != nil {
 		return err
 	}
+	matches, err := s.pendingProjectMatches(name, source, expected)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return errors.New(uncertainRemoval(name, source, target, trashInfo))
+	}
 	actual, sourceErr := directoryIdentity(source)
 	if !inFlight && target == "" && sourceErr == nil && actual == expected {
 		_, err := s.db.Exec(`DELETE FROM pending_removal WHERE singleton=1`)
@@ -92,13 +141,13 @@ func (s *store) reconcileRemoval() error {
 			if err := syncTrashParents(source, target); err != nil {
 				return err
 			}
-			return s.completeRemoval(name, source)
+			return s.completeRemoval(name, source, expected)
 		}
 	}
 	return errors.New(uncertainRemoval(name, source, target, trashInfo))
 }
 
-func (s *store) remove(name string, force bool) error {
+func (s *store) remove(name string, force, trustLegacy bool) error {
 	p, err := s.info(name)
 	if err != nil {
 		return err
@@ -109,12 +158,30 @@ func (s *store) remove(name string, force bool) error {
 	if err := s.guardIndependentLocation(p.Location, name); err != nil {
 		return err
 	}
-	identity, err := directoryIdentity(p.Location)
+	recorded, hasRecorded, err := p.recordedIdentity()
+	if err != nil {
+		return err
+	}
+	actual, err := directoryIdentity(p.Location)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
 		return err
 	}
-	consent, err := confirmRemoval(p, missing, force)
+	if hasRecorded {
+		if !missing && actual != recorded {
+			return fmt.Errorf("removal refused: directory at %s does not match recorded identity for %q (possible replacement directory); files and tracking unchanged", p.Location, p.Name)
+		}
+		if trustLegacy {
+			return fmt.Errorf("project %q already has a recorded directory identity; --trust-legacy-directory applies only to legacy records", p.Name)
+		}
+	} else if !missing && !trustLegacy {
+		return fmt.Errorf("removal refused: project %q is a legacy record without stored directory identity; inspect %s and re-run with --trust-legacy-directory to trust it for this removal", p.Name, p.Location)
+	}
+	identity := actual
+	if hasRecorded {
+		identity = recorded
+	}
+	consent, err := confirmRemoval(p, missing, force, !hasRecorded && !missing && trustLegacy)
 	if err != nil {
 		return err
 	}
@@ -124,15 +191,22 @@ func (s *store) remove(name string, force bool) error {
 	}
 	if missing {
 		if _, err := os.Lstat(p.Location); !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("removal path changed: %s", p.Location)
+			return fmt.Errorf("removal path changed: %s; files and tracking unchanged", p.Location)
 		}
-		if err := s.completeRemoval(name, p.Location); err != nil {
+		var recordedPtr *directoryID
+		if hasRecorded {
+			recordedPtr = &recorded
+		}
+		if err := s.completeRecordOnlyRemoval(name, p.Location, recordedPtr); err != nil {
 			return err
 		}
 	} else {
-		actual, err := directoryIdentity(p.Location)
-		if err != nil || actual != identity {
-			return fmt.Errorf("removal path changed: %s", p.Location)
+		rechecked, err := directoryIdentity(p.Location)
+		if err != nil {
+			return fmt.Errorf("removal path changed: %s; files and tracking unchanged", p.Location)
+		}
+		if rechecked != identity {
+			return fmt.Errorf("removal path changed (possible replacement directory): %s; files and tracking unchanged", p.Location)
 		}
 		if _, err := s.db.Exec(`INSERT INTO pending_removal(singleton,name,source,device,inode) VALUES(1,?,?,?,?)`, name, p.Location, identity.device, identity.inode); err != nil {
 			return err

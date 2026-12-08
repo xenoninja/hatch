@@ -13,7 +13,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-type project struct{ Name, Date, Status, Location string }
+type project struct {
+	Name, Date, Status, Location string
+	Device, Inode                sql.NullString
+}
 type store struct {
 	db          *sql.DB
 	lock        *os.File
@@ -94,7 +97,8 @@ var storeTables = []storeTable{
 		ddl: `CREATE TABLE IF NOT EXISTS projects (
    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
    name TEXT NOT NULL UNIQUE, created_date TEXT NOT NULL,
-   status TEXT NOT NULL, location TEXT NOT NULL UNIQUE
+   status TEXT NOT NULL, location TEXT NOT NULL UNIQUE,
+   device TEXT, inode TEXT
   )`,
 		requiredColumns: []string{"sequence", "name", "created_date", "status", "location"},
 	},
@@ -183,6 +187,18 @@ func ensureStoreSchema(db *sql.DB) (bool, error) {
 
 func migrateStoreSchema(tx *sql.Tx, existingColumns map[string]map[string]bool) (bool, error) {
 	changed := false
+	// Existing registries predate persisted project directory identity.
+	if cols := existingColumns["projects"]; cols != nil {
+		for _, column := range []string{"device", "inode"} {
+			if !cols[column] {
+				if _, err := tx.Exec(`ALTER TABLE projects ADD COLUMN ` + column + ` TEXT`); err != nil {
+					return false, err
+				}
+				cols[column] = true
+				changed = true
+			}
+		}
+	}
 	// Existing macOS registries predate durable Linux trash metadata receipts.
 	if cols := existingColumns["pending_removal"]; cols != nil && !cols["trash_info"] {
 		if _, err := tx.Exec(`ALTER TABLE pending_removal ADD COLUMN trash_info TEXT NOT NULL DEFAULT ''`); err != nil {
@@ -249,7 +265,7 @@ func (s *store) close() { s.db.Close(); s.lock.Close() }
 
 func (s *store) info(name string) (project, error) {
 	var p project
-	err := s.db.QueryRow(`SELECT name,created_date,status,location FROM projects WHERE name=?`, name).Scan(&p.Name, &p.Date, &p.Status, &p.Location)
+	err := s.db.QueryRow(`SELECT name,created_date,status,location,device,inode FROM projects WHERE name=?`, name).Scan(&p.Name, &p.Date, &p.Status, &p.Location, &p.Device, &p.Inode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, fmt.Errorf("unknown experimental project %q", name)
 	}
@@ -259,7 +275,7 @@ func (s *store) info(name string) (project, error) {
 func (s *store) list() ([]project, error) {
 	// The unique sequence is a total creation order, including same-date
 	// creations and clock changes; no date-based tie breaker is needed.
-	rows, err := s.db.Query(`SELECT name,created_date,status,location FROM projects ORDER BY sequence DESC`)
+	rows, err := s.db.Query(`SELECT name,created_date,status,location,device,inode FROM projects ORDER BY sequence DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +283,7 @@ func (s *store) list() ([]project, error) {
 	var projects []project
 	for rows.Next() {
 		var p project
-		if err := rows.Scan(&p.Name, &p.Date, &p.Status, &p.Location); err != nil {
+		if err := rows.Scan(&p.Name, &p.Date, &p.Status, &p.Location, &p.Device, &p.Inode); err != nil {
 			return nil, err
 		}
 		projects = append(projects, p)
@@ -330,6 +346,46 @@ func syncDirectory(path string) error {
 
 type directoryID struct{ device, inode string }
 
+func (p project) recordedIdentity() (directoryID, bool, error) {
+	if !p.Device.Valid && !p.Inode.Valid {
+		return directoryID{}, false, nil
+	}
+	if !p.Device.Valid || !p.Inode.Valid || p.Device.String == "" || p.Inode.String == "" {
+		return directoryID{}, false, fmt.Errorf("project %q has incomplete recorded directory identity; manual investigation required", p.Name)
+	}
+	return directoryID{p.Device.String, p.Inode.String}, true, nil
+}
+
+func (s *store) pendingProjectMatches(name, source string, expected directoryID) (bool, error) {
+	if expected.device == "" || expected.inode == "" {
+		return false, nil
+	}
+	var p project
+	err := s.db.QueryRow(`SELECT name,created_date,status,location,device,inode FROM projects WHERE name=?`, name).Scan(&p.Name, &p.Date, &p.Status, &p.Location, &p.Device, &p.Inode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if p.Location != source {
+		return false, nil
+	}
+	switch p.Status {
+	case "active", "completed", "abandoned":
+	default:
+		return false, nil
+	}
+	recorded, hasRecorded, err := p.recordedIdentity()
+	if err != nil {
+		return false, nil
+	}
+	if hasRecorded && recorded != expected {
+		return false, nil
+	}
+	return true, nil
+}
+
 func directoryIdentity(path string) (directoryID, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -343,7 +399,7 @@ func directoryIdentity(path string) (directoryID, error) {
 }
 
 func (s *store) create(name, date string) (project, error) {
-	p := project{name, date, "active", filepath.Join(s.experiments, date+"-"+name)}
+	p := project{Name: name, Date: date, Status: "active", Location: filepath.Join(s.experiments, date+"-"+name)}
 	var count int
 	if err := s.db.QueryRow(`SELECT count(*) FROM projects WHERE name=?`, name).Scan(&count); err != nil {
 		return p, err
@@ -385,6 +441,8 @@ func (s *store) create(name, date string) (project, error) {
 		return p, err
 	}
 	interrupt("before-registry")
+	p.Device = sql.NullString{String: identity.device, Valid: true}
+	p.Inode = sql.NullString{String: identity.inode, Valid: true}
 	if err := s.completeCreation(p); err != nil {
 		return p, err
 	}
@@ -393,12 +451,19 @@ func (s *store) create(name, date string) (project, error) {
 }
 
 func (s *store) completeCreation(p project) error {
+	identity, recorded, err := p.recordedIdentity()
+	if err != nil {
+		return fmt.Errorf("cannot register experimental project %q at %s: %w; files and pending evidence preserved", p.Name, p.Location, err)
+	}
+	if !recorded {
+		return fmt.Errorf("cannot register experimental project %q at %s: missing directory identity; files and pending evidence preserved; manual investigation required", p.Name, p.Location)
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO projects(name,created_date,status,location) VALUES(?,?,?,?)`, p.Name, p.Date, p.Status, p.Location); err != nil {
+	if _, err := tx.Exec(`INSERT INTO projects(name,created_date,status,location,device,inode) VALUES(?,?,?,?,?,?)`, p.Name, p.Date, p.Status, p.Location, identity.device, identity.inode); err != nil {
 		return fmt.Errorf("cannot register experimental project %q at %s: %w; files and pending evidence preserved; manual investigation required", p.Name, p.Location, err)
 	}
 	if _, err := tx.Exec(`DELETE FROM pending_creation WHERE singleton=1`); err != nil {
@@ -429,9 +494,10 @@ func (s *store) reconcile() error {
 		_, err = s.db.Exec(`DELETE FROM pending_creation WHERE singleton=1`)
 		return err
 	}
-	if err != nil || !dev.Valid || !ino.Valid || actual != (directoryID{dev.String, ino.String}) {
+	if err != nil || !dev.Valid || !ino.Valid || dev.String == "" || ino.String == "" || actual != (directoryID{dev.String, ino.String}) {
 		return fmt.Errorf("uncertain interrupted creation of %q at %s; files preserved, mutations blocked (pending evidence in registry); manual investigation required", p.Name, p.Location)
 	}
 	p.Status = "active"
+	p.Device, p.Inode = dev, ino
 	return s.completeCreation(p)
 }

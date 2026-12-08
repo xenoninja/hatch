@@ -12,7 +12,7 @@ import (
 // The test build can inject a kernel move failure at this filesystem boundary.
 var moveDirectory = renameExclusive
 
-func (s *store) completePromotion(name, source, target string) error {
+func (s *store) completePromotion(name, source, target string, expected directoryID) error {
 	// Sync both rename entries before committing the new registry location.
 	if err := syncMoveParents(source, target); err != nil {
 		return err
@@ -22,7 +22,10 @@ func (s *store) completePromotion(name, source, target string) error {
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec(`UPDATE projects SET status='promoted',location=? WHERE name=? AND location=? AND status IN ('active','completed','abandoned')`, target, name, source)
+	result, err := tx.Exec(
+		`UPDATE projects SET status='promoted',location=?,device=?,inode=? WHERE name=? AND location=? AND status IN ('active','completed','abandoned') AND ((device=? AND inode=?) OR (device IS NULL AND inode IS NULL))`,
+		target, expected.device, expected.inode, name, source, expected.device, expected.inode,
+	)
 	if err != nil {
 		return err
 	}
@@ -50,6 +53,13 @@ func (s *store) reconcilePromotion() error {
 	if err != nil {
 		return err
 	}
+	matches, err := s.pendingProjectMatches(name, source, expected)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("uncertain interrupted promotion of %q: %s -> %s; files preserved, mutations blocked (pending evidence in registry); manual investigation required", name, source, target)
+	}
 	sourceID, sourceErr := directoryIdentity(source)
 	targetID, targetErr := directoryIdentity(target)
 	if sourceErr == nil && sourceID == expected && errors.Is(targetErr, os.ErrNotExist) {
@@ -57,7 +67,7 @@ func (s *store) reconcilePromotion() error {
 		return err
 	}
 	if errors.Is(sourceErr, os.ErrNotExist) && targetErr == nil && targetID == expected {
-		return s.completePromotion(name, source, target)
+		return s.completePromotion(name, source, target, expected)
 	}
 	return fmt.Errorf("uncertain interrupted promotion of %q: %s -> %s; files preserved, mutations blocked (pending evidence in registry); manual investigation required", name, source, target)
 }
@@ -157,7 +167,31 @@ func (s *store) promotionTarget(source, target string) (string, error) {
 	return target, nil
 }
 
-func (s *store) promote(name, target string) (project, error) {
+func verifyPromotionSource(p project, trustLegacy bool) (directoryID, error) {
+	recorded, hasRecorded, err := p.recordedIdentity()
+	if err != nil {
+		return directoryID{}, err
+	}
+	actual, err := directoryIdentity(p.Location)
+	if err != nil {
+		return directoryID{}, fmt.Errorf("promotion source %s: %w", p.Location, err)
+	}
+	if hasRecorded {
+		if actual != recorded {
+			return directoryID{}, fmt.Errorf("promotion refused: directory at %s does not match recorded identity for %q (possible replacement directory); files and tracking unchanged", p.Location, p.Name)
+		}
+		if trustLegacy {
+			return directoryID{}, fmt.Errorf("project %q already has a recorded directory identity; --trust-legacy-directory applies only to legacy records", p.Name)
+		}
+		return recorded, nil
+	}
+	if !trustLegacy {
+		return directoryID{}, fmt.Errorf("promotion refused: project %q is a legacy record without stored directory identity; inspect %s and re-run with --trust-legacy-directory to trust it for this promotion", p.Name, p.Location)
+	}
+	return actual, nil
+}
+
+func (s *store) promote(name, target string, trustLegacy bool) (project, error) {
 	p, err := s.info(name)
 	if err != nil {
 		return p, err
@@ -168,9 +202,9 @@ func (s *store) promote(name, target string) (project, error) {
 	if err := s.guardIndependentLocation(p.Location, name); err != nil {
 		return p, err
 	}
-	identity, err := directoryIdentity(p.Location)
+	identity, err := verifyPromotionSource(p, trustLegacy)
 	if err != nil {
-		return p, fmt.Errorf("promotion source %s: %w", p.Location, err)
+		return p, err
 	}
 	target, err = s.promotionTarget(p.Location, target)
 	if err != nil {
@@ -182,6 +216,13 @@ func (s *store) promote(name, target string) (project, error) {
 	}
 	if identity.device != parentID.device {
 		return p, fmt.Errorf("cross-filesystem promotion is not supported: %s -> %s", p.Location, target)
+	}
+	actual, err := directoryIdentity(p.Location)
+	if err != nil {
+		return p, fmt.Errorf("promotion source %s: %w", p.Location, err)
+	}
+	if actual != identity {
+		return p, fmt.Errorf("promotion refused: directory at %s no longer matches verified identity for %q (possible replacement directory); files and tracking unchanged", p.Location, p.Name)
 	}
 	if _, err := s.db.Exec(`INSERT INTO pending_promotion(singleton,name,source,target,device,inode) VALUES(1,?,?,?,?,?)`, name, p.Location, target, identity.device, identity.inode); err != nil {
 		return p, err
@@ -196,10 +237,12 @@ func (s *store) promote(name, target string) (project, error) {
 		return p, fmt.Errorf("promotion move %s -> %s (same filesystem required): %w", p.Location, target, err)
 	}
 	interrupt("after-promotion-move")
-	if err := s.completePromotion(name, p.Location, target); err != nil {
+	if err := s.reconcilePromotion(); err != nil {
 		return p, err
 	}
 	interrupt("after-promotion-registry")
 	p.Status, p.Location = "promoted", target
+	p.Device = sql.NullString{String: identity.device, Valid: true}
+	p.Inode = sql.NullString{String: identity.inode, Valid: true}
 	return p, nil
 }
