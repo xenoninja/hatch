@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	_ "modernc.org/sqlite"
@@ -41,6 +42,15 @@ func openStore(root, experiments string, create bool) (*store, error) {
 		lock.Close()
 		return nil, err
 	}
+	if !create {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			lock.Close()
+			return nil, nil
+		} else if err != nil {
+			lock.Close()
+			return nil, err
+		}
+	}
 	mode := "rw"
 	if create {
 		mode = "rwc"
@@ -57,56 +67,182 @@ func openStore(root, experiments string, create bool) (*store, error) {
 		s.close()
 		return nil, err
 	}
-	if create {
-		_, err = db.Exec(`CREATE TABLE IF NOT EXISTS projects (
-   sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-   name TEXT NOT NULL UNIQUE, created_date TEXT NOT NULL,
-   status TEXT NOT NULL, location TEXT NOT NULL UNIQUE
-  );
-  CREATE TABLE IF NOT EXISTS pending_creation (
-   singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL,
-   created_date TEXT NOT NULL, location TEXT NOT NULL, device TEXT, inode TEXT
-  );`)
-		if err != nil {
-			s.close()
-			return nil, err
-		}
-	}
-	// Upgrade existing registries under the same lock used for mutations and recovery.
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS pending_promotion (
- singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL,
- source TEXT NOT NULL, target TEXT NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL
- )`); err != nil {
+	interrupt("before-schema-init")
+	changed, err := ensureStoreSchema(db)
+	if err != nil {
 		s.close()
 		return nil, err
 	}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS pending_removal (
- singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL,
- source TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', device TEXT NOT NULL, inode TEXT NOT NULL,
- in_flight INTEGER NOT NULL DEFAULT 0 CHECK(in_flight IN (0,1))
- )`); err != nil {
-		s.close()
-		return nil, err
-	}
-	// Existing macOS registries predate durable Linux trash metadata receipts.
-	var hasTrashInfo int
-	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('pending_removal') WHERE name='trash_info'`).Scan(&hasTrashInfo); err != nil {
-		s.close()
-		return nil, err
-	}
-	if hasTrashInfo == 0 {
-		if _, err := db.Exec(`ALTER TABLE pending_removal ADD COLUMN trash_info TEXT NOT NULL DEFAULT ''`); err != nil {
-			s.close()
-			return nil, err
-		}
-	}
-	if create {
+	if create || changed {
 		if err := syncDirectory(root); err != nil {
 			s.close()
 			return nil, err
 		}
 	}
 	return s, nil
+}
+
+type storeTable struct {
+	name            string
+	ddl             string
+	requiredColumns []string
+}
+
+var storeTables = []storeTable{
+	{
+		name: "projects",
+		ddl: `CREATE TABLE IF NOT EXISTS projects (
+   sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+   name TEXT NOT NULL UNIQUE, created_date TEXT NOT NULL,
+   status TEXT NOT NULL, location TEXT NOT NULL UNIQUE
+  )`,
+		requiredColumns: []string{"sequence", "name", "created_date", "status", "location"},
+	},
+	{
+		name: "pending_creation",
+		ddl: `CREATE TABLE IF NOT EXISTS pending_creation (
+   singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL,
+   created_date TEXT NOT NULL, location TEXT NOT NULL, device TEXT, inode TEXT
+  )`,
+		requiredColumns: []string{"singleton", "name", "created_date", "location", "device", "inode"},
+	},
+	{
+		name: "pending_promotion",
+		ddl: `CREATE TABLE IF NOT EXISTS pending_promotion (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL,
+ source TEXT NOT NULL, target TEXT NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL
+ )`,
+		requiredColumns: []string{"singleton", "name", "source", "target", "device", "inode"},
+	},
+	{
+		name: "pending_removal",
+		ddl: `CREATE TABLE IF NOT EXISTS pending_removal (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL,
+ source TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', device TEXT NOT NULL, inode TEXT NOT NULL,
+ in_flight INTEGER NOT NULL DEFAULT 0 CHECK(in_flight IN (0,1)),
+ trash_info TEXT NOT NULL DEFAULT ''
+ )`,
+		requiredColumns: []string{"singleton", "name", "source", "target", "device", "inode", "in_flight"},
+	},
+}
+
+// Initialize or migrate all supported registry schema versions atomically under
+// the registry lock. Existing records and pending evidence are preserved, while
+// malformed or unrelated databases fail without being modified.
+func ensureStoreSchema(db *sql.DB) (bool, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	existing, err := existingSchemaTables(tx)
+	if err != nil {
+		return false, err
+	}
+	existingColumns := make(map[string]map[string]bool, len(storeTables))
+	for _, table := range storeTables {
+		if !existing[table.name] {
+			continue
+		}
+		columns, err := tableColumns(tx, table.name)
+		if err != nil {
+			return false, err
+		}
+		for _, col := range table.requiredColumns {
+			if !columns[col] {
+				return false, fmt.Errorf("malformed registry database: table %q missing required column %q", table.name, col)
+			}
+		}
+		existingColumns[table.name] = columns
+	}
+	changed := false
+	for _, table := range storeTables {
+		if existing[table.name] {
+			continue
+		}
+		if _, err := tx.Exec(table.ddl); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+
+	migrated, err := migrateStoreSchema(tx, existingColumns)
+	if err != nil {
+		return false, err
+	}
+	changed = changed || migrated
+	if changed {
+		interrupt("during-schema-init")
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
+func migrateStoreSchema(tx *sql.Tx, existingColumns map[string]map[string]bool) (bool, error) {
+	changed := false
+	// Existing macOS registries predate durable Linux trash metadata receipts.
+	if cols := existingColumns["pending_removal"]; cols != nil && !cols["trash_info"] {
+		if _, err := tx.Exec(`ALTER TABLE pending_removal ADD COLUMN trash_info TEXT NOT NULL DEFAULT ''`); err != nil {
+			return false, err
+		}
+		cols["trash_info"] = true
+		changed = true
+	}
+	return changed, nil
+}
+
+func existingSchemaTables(tx *sql.Tx) (map[string]bool, error) {
+	known := make(map[string]bool, len(storeTables))
+	for _, table := range storeTables {
+		known[table.name] = true
+	}
+	rows, err := tx.Query(`SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	existing := make(map[string]bool, len(storeTables))
+	for rows.Next() {
+		var objType, name string
+		if err := rows.Scan(&objType, &name); err != nil {
+			return nil, err
+		}
+		lower := strings.ToLower(name)
+		switch objType {
+		case "table":
+			if !known[lower] {
+				return nil, fmt.Errorf("malformed registry database: unexpected table %q", name)
+			}
+			existing[lower] = true
+		case "view":
+			return nil, fmt.Errorf("malformed registry database: unexpected view %q", name)
+		case "index", "trigger":
+			if known[lower] {
+				return nil, fmt.Errorf("malformed registry database: unexpected %s %q", objType, name)
+			}
+		}
+	}
+	return existing, rows.Err()
+}
+
+func tableColumns(tx *sql.Tx, table string) (map[string]bool, error) {
+	rows, err := tx.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		columns[strings.ToLower(name)] = true
+	}
+	return columns, rows.Err()
 }
 
 func (s *store) close() { s.db.Close(); s.lock.Close() }
