@@ -129,7 +129,7 @@ func (s *store) reconcileRemoval() error {
 		return errors.New(uncertainRemoval(name, source, target, trashInfo))
 	}
 	actual, sourceErr := directoryIdentity(source)
-	if !inFlight && target == "" && sourceErr == nil && actual == expected {
+	if !inFlight && target == "" && trashInfo == "" && sourceErr == nil && actual == expected {
 		_, err := s.db.Exec(`DELETE FROM pending_removal WHERE singleton=1`)
 		return err
 	}
@@ -384,8 +384,15 @@ func (s *store) executeRemoval(target removalSnapshot) error {
 			return err
 		})
 		if err != nil {
-			if _, dbErr := s.db.Exec(`UPDATE pending_removal SET in_flight=0 WHERE singleton=1`); dbErr != nil {
-				return fmt.Errorf("trash failed: %w; could not record helper completion: %v; pending evidence retained", err, dbErr)
+			var preMove preMoveTrashError
+			if errors.As(err, &preMove) {
+				if _, dbErr := s.db.Exec(`UPDATE pending_removal SET in_flight=0,target='',trash_info='' WHERE singleton=1`); dbErr != nil {
+					return fmt.Errorf("trash failed: %w; could not clear pre-move plan: %v; pending evidence retained", err, dbErr)
+				}
+			} else {
+				if _, dbErr := s.db.Exec(`UPDATE pending_removal SET in_flight=0 WHERE singleton=1`); dbErr != nil {
+					return fmt.Errorf("trash failed: %w; could not record helper completion: %v; pending evidence retained", err, dbErr)
+				}
 			}
 			if recoveryErr := s.reconcileRemoval(); recoveryErr != nil {
 				return fmt.Errorf("trash failed: %w; %v", err, recoveryErr)

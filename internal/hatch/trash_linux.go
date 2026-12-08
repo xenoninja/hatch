@@ -5,11 +5,24 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
 )
+
+var trashMove = renameExclusive
+
+type fileID struct{ device, inode uint64 }
+
+func statFileID(info os.FileInfo) fileID {
+	stat := info.Sys().(*syscall.Stat_t)
+	return fileID{uint64(stat.Dev), uint64(stat.Ino)}
+}
 
 func syncTrashParents(source, target string) error {
 	return syncMoveParents(source, target)
@@ -23,6 +36,10 @@ func nativeTrash(source string, record recordTrashPlan) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("Linux trash unavailable for %s: %w", source, err)
 	}
+	infoDirID, err := directoryIdentity(filepath.Join(root, "info"))
+	if err != nil {
+		return "", err
+	}
 	target, err := unusedTrashTarget(root, filepath.Base(source))
 	if err != nil {
 		return "", err
@@ -35,30 +52,125 @@ func nativeTrash(source string, record recordTrashPlan) (string, error) {
 	interrupt("linux-trash-planned")
 	f, err := os.OpenFile(infoPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return "", err
+		return "", preMoveTrashError{err}
 	}
 	interrupt("linux-trash-metadata-created")
+	stat, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	createdID := statFileID(stat)
 	_, err = f.WriteString(metadata)
 	interrupt("linux-trash-metadata-written")
 	if err == nil {
 		err = f.Sync()
 	}
-	closeErr := f.Close()
 	if err != nil {
-		return "", err
+		rollbackErr := rollbackOwnedTrashInfo(err, root, infoDirID, infoPath, createdID, metadata, false)
+		_ = f.Close()
+		return "", rollbackErr
 	}
-	if closeErr != nil {
-		return "", closeErr
+	if err := f.Close(); err != nil {
+		return "", rollbackOwnedTrashInfo(err, root, infoDirID, infoPath, createdID, metadata, true)
 	}
 	if err := syncDirectory(filepath.Dir(infoPath)); err != nil {
-		return "", err
+		return "", rollbackOwnedTrashInfo(err, root, infoDirID, infoPath, createdID, metadata, true)
 	}
 	interrupt("linux-trash-metadata-synced")
-	if err := renameExclusive(source, target); err != nil {
-		return "", err
+	if err := trashMove(source, target); err != nil {
+		return "", rollbackOwnedTrashInfo(err, root, infoDirID, infoPath, createdID, metadata, true)
 	}
 	interrupt("linux-trash-payload-moved")
 	return target, nil
+}
+
+func rollbackOwnedTrashInfo(cause error, root string, infoDirID directoryID, infoPath string, createdID fileID, expected string, verifyContent bool) error {
+	if cleanupErr := removeOwnedTrashInfo(root, infoDirID, infoPath, createdID, expected, verifyContent); cleanupErr != nil {
+		return fmt.Errorf("%w; metadata cleanup failed: %v", cause, cleanupErr)
+	}
+	return preMoveTrashError{cause}
+}
+
+func verifyOwnedTrashInfoStat(path string, st unix.Stat_t, expected fileID) error {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("trash metadata is not a regular file: %s", path)
+	}
+	if st.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("trash metadata owner changed: %s", path)
+	}
+	if (fileID{uint64(st.Dev), uint64(st.Ino)}) != expected {
+		return fmt.Errorf("trash metadata identity changed: %s", path)
+	}
+	return nil
+}
+
+// removeOwnedTrashInfo removes only the exact .trashinfo regular file created
+// by this attempt, refusing symlinked/unsafe directories or replaced entries.
+func removeOwnedTrashInfo(root string, infoDirID directoryID, infoPath string, createdID fileID, expected string, verifyContent bool) error {
+	infoDir := filepath.Dir(infoPath)
+	for _, directory := range []string{root, infoDir} {
+		if err := checkTrashDirectory(directory); err != nil {
+			return err
+		}
+	}
+	dirFD, err := unix.Open(infoDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dirFD)
+
+	var dirStat unix.Stat_t
+	if err := unix.Fstat(dirFD, &dirStat); err != nil {
+		return err
+	}
+	if dirStat.Mode&unix.S_IFMT != unix.S_IFDIR || dirStat.Mode&0777 != 0700 || dirStat.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("unsafe trash directory %s: must be a non-symlink directory owned by the current user with mode 0700", infoDir)
+	}
+	if (directoryID{fmt.Sprint(dirStat.Dev), fmt.Sprint(dirStat.Ino)}) != infoDirID {
+		return fmt.Errorf("trash info directory changed: %s", infoDir)
+	}
+
+	base := filepath.Base(infoPath)
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if err := verifyOwnedTrashInfoStat(infoPath, st, createdID); err != nil {
+		return err
+	}
+	if verifyContent {
+		fd, err := unix.Openat(dirFD, base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		f := os.NewFile(uintptr(fd), infoPath)
+		defer f.Close()
+		var openedStat unix.Stat_t
+		if err := unix.Fstat(fd, &openedStat); err != nil {
+			return err
+		}
+		if err := verifyOwnedTrashInfoStat(infoPath, openedStat, createdID); err != nil {
+			return err
+		}
+		data, err := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
+		if err != nil {
+			return err
+		}
+		if string(data) != expected {
+			return fmt.Errorf("trash metadata does not match owned attempt: %s", infoPath)
+		}
+		if err := unix.Fstatat(dirFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		if err := verifyOwnedTrashInfoStat(infoPath, st, createdID); err != nil {
+			return err
+		}
+	}
+	if err := unix.Unlinkat(dirFD, base, 0); err != nil {
+		return err
+	}
+	return unix.Fsync(dirFD)
 }
 
 func linuxTrashRoot(source string) (string, error) {
