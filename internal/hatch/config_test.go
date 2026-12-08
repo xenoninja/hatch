@@ -222,3 +222,119 @@ func TestXDGStorage(t *testing.T) {
 	contains(t, run(t, home, false, []string{"XDG_DATA_HOME=" + filepath.Join(outside, "other")}, "info", "first"), "unknown experimental project")
 	absent(t, filepath.Join(outside, "other"))
 }
+
+func TestDefaultExperimentsResolveSymlink(t *testing.T) {
+	for _, kind := range []string{"no-config", "unset-key"} {
+		t.Run(kind, func(t *testing.T) {
+			home := resolvedTempDir(t)
+			if kind == "unset-key" {
+				writeConfig(t, filepath.Join(home, ".config"), "# Default experiments dir\n")
+			}
+
+			// Absent default experiments directory: inspection creates nothing.
+			contains(t, run(t, home, false, nil, "info", "first"), "unknown experimental project")
+			contains(t, run(t, home, true, nil, "list"), "No experimental projects tracked.")
+			assertPath(t, home, nil, "", "unknown experimental project", "path", "first")
+			absent(t, filepath.Join(home, "experiments"), filepath.Join(home, ".local"))
+
+			realA := filepath.Join(home, "real-a")
+			realB := filepath.Join(home, "real-b")
+			for _, dir := range []string{realA, realB} {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link := filepath.Join(home, "experiments")
+			if err := os.Symlink(realA, link); err != nil {
+				t.Fatal(err)
+			}
+
+			// Fresh inspection through a symlinked ~/experiments still creates nothing.
+			contains(t, run(t, home, false, nil, "info", "first"), "unknown experimental project")
+			absent(t, filepath.Join(home, ".local"))
+			entries, err := os.ReadDir(realA)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("inspection modified real-a: %v %v", entries, err)
+			}
+
+			firstLocation := filepath.Join(realA, "2026-09-14-first")
+			contains(t, run(t, home, true, nil, "new", "first"), "Location: "+firstLocation+"\n")
+			assertPath(t, home, nil, firstLocation+"\n", "", "path", "first")
+
+			// Retargeting ~/experiments must not redirect the already recorded project.
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realB, link); err != nil {
+				t.Fatal(err)
+			}
+			contains(t, run(t, home, true, nil, "info", "first"), "Location: "+firstLocation+"\n")
+			assertPath(t, home, nil, firstLocation+"\n", "", "path", "first")
+			secondLocation := filepath.Join(realB, "2026-09-14-second")
+			contains(t, run(t, home, true, nil, "new", "second"), "Location: "+secondLocation+"\n")
+			assertPath(t, home, nil, secondLocation+"\n", "", "path", "second")
+			absent(t, filepath.Join(realB, "2026-09-14-first"))
+		})
+	}
+}
+
+func TestInvalidDefaultExperimentsDirectory(t *testing.T) {
+	for _, kind := range []string{"file", "dangling-link"} {
+		t.Run(kind, func(t *testing.T) {
+			home := resolvedTempDir(t)
+			target := filepath.Join(home, "experiments")
+			if kind == "file" {
+				if err := os.WriteFile(target, []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Symlink("missing", target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, args := range [][]string{{"new", "first"}, {"info", "first"}, {"list"}, {"path", "first"}} {
+				contains(t, run(t, home, false, nil, args...), "default experiments directory")
+			}
+			absent(t, filepath.Join(home, ".local"))
+			run(t, home, true, nil, "--help")
+		})
+	}
+}
+
+func TestDanglingConfigSymlink(t *testing.T) {
+	for _, kind := range []string{"default-config", "xdg-config"} {
+		t.Run(kind, func(t *testing.T) {
+			home, outside := resolvedTempDir(t), resolvedTempDir(t)
+			configRoot := filepath.Join(home, ".config")
+			dataRoot := filepath.Join(home, ".local")
+			var env []string
+			if kind == "xdg-config" {
+				configRoot = filepath.Join(outside, "config")
+				dataRoot = filepath.Join(outside, "data")
+				env = []string{"XDG_CONFIG_HOME=" + configRoot, "XDG_DATA_HOME=" + dataRoot}
+			}
+			configDir := filepath.Join(configRoot, "hatch")
+			if err := os.MkdirAll(configDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(configDir, "config.toml")
+			if err := os.Symlink(filepath.Join(outside, "missing.toml"), configPath); err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{{"new", "first"}, {"info", "first"}, {"list"}, {"path", "first"}, {"status", "first", "active"}, {"remove", "first", "--force"}} {
+				contains(t, run(t, home, false, env, args...), "configuration", "dangling symlink")
+			}
+			absent(t, dataRoot, filepath.Join(home, ".local"), filepath.Join(home, "experiments"))
+			run(t, home, true, env, "--help")
+			run(t, home, true, env, "--version")
+			run(t, home, true, env, "shell-init", "bash")
+
+			// A valid symlink target works normally.
+			realTarget := filepath.Join(outside, "real-experiments")
+			if err := os.WriteFile(filepath.Join(outside, "missing.toml"), []byte("experiments_dir = '"+realTarget+"'\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			contains(t, run(t, home, true, env, "new", "first"), "Location: "+filepath.Join(realTarget, "2026-09-14-first")+"\n")
+		})
+	}
+}

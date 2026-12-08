@@ -50,6 +50,15 @@ func run(t *testing.T, home string, success bool, controls []string, args ...str
 	}
 	return out
 }
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func contains(t *testing.T, out string, values ...string) {
 	t.Helper()
 	for _, v := range values {

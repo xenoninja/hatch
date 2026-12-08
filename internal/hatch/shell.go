@@ -1,6 +1,9 @@
 package hatch
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
 
 const navigationHelp = `Usage: hatch
 Browse all tracked projects alphabetically and enter one in the current shell.
@@ -26,8 +29,8 @@ Use hatch path <name> to print a location without entering it.
 
 func shellCommand(args []string) error {
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
-		fmt.Print(navigationHelp)
-		return nil
+		_, err := fmt.Fprint(os.Stdout, navigationHelp)
+		return err
 	}
 	if args[0] == "cd" {
 		if len(args) != 2 {
@@ -43,13 +46,14 @@ func shellCommand(args []string) error {
 	}
 	switch args[1] {
 	case "bash", "zsh":
-		fmt.Print(bourneIntegration)
+		_, err := fmt.Fprint(os.Stdout, bourneIntegration)
+		return err
 	case "fish":
-		fmt.Print(fishIntegration)
+		_, err := fmt.Fprint(os.Stdout, fishIntegration)
+		return err
 	default:
 		return fmt.Errorf("unsupported shell %q; usage: hatch shell-init <bash|zsh|fish>", args[1])
 	}
-	return nil
 }
 
 const bourneIntegration = `hatch() {

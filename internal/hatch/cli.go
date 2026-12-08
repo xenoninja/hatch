@@ -55,7 +55,7 @@ Enter is required for one match and does nothing with zero matches.
 Changed or relocated selections refresh results and require another Enter.
 Run hatch cd --help for shell setup; reload the integration after upgrading.
 
-More details: https://github.com/xenoninja/hatch/blob/main/docs/reference.md
+More details: https://github.com/xenoninja/hatch/blob/HEAD/docs/reference.md
 `
 
 // Execute runs a Hatch command with the given command-line arguments.
@@ -71,14 +71,14 @@ func Execute(args []string) error {
 		if len(args) != 1 {
 			return fmt.Errorf("expected hatch %s; use hatch --help", args[0])
 		}
-		fmt.Printf("hatch %s\n\n%s", version(), help)
-		return nil
+		_, err := fmt.Fprintf(os.Stdout, "hatch %s\n\n%s", version(), help)
+		return err
 	case "version", "--version":
 		if len(args) != 1 {
 			return fmt.Errorf("expected hatch %s; use hatch --help", args[0])
 		}
-		fmt.Printf("hatch %s\n", version())
-		return nil
+		_, err := fmt.Fprintf(os.Stdout, "hatch %s\n", version())
+		return err
 	case "cd", "shell-init":
 		return shellCommand(args)
 	case "new", "info", "path":
@@ -104,8 +104,8 @@ func Execute(args []string) error {
 		return fmt.Errorf("unknown command %q\nRun 'hatch help' for available commands and examples.", args[0])
 	}
 	if !force && len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
-		fmt.Printf("hatch %s\n\n%s", version(), help)
-		return nil
+		_, err := fmt.Fprintf(os.Stdout, "hatch %s\n\n%s", version(), help)
+		return err
 	}
 	if len(args) != wantArgs {
 		return fmt.Errorf("expected hatch %s; use hatch %s --help", usage, args[0])
@@ -165,7 +165,9 @@ func Execute(args []string) error {
 		_, err := fmt.Fprintln(os.Stdout, p.Location)
 		return err
 	}
-	fmt.Printf("Name: %s\nCreated: %s\nStatus: %s\nLocation: %s\n", p.Name, p.Date, p.Status, p.Location)
+	if _, err := fmt.Fprintf(os.Stdout, "Name: %s\nCreated: %s\nStatus: %s\nLocation: %s\n", p.Name, p.Date, p.Status, p.Location); err != nil {
+		return err
+	}
 	warnLocation(p)
 	return nil
 }
@@ -176,9 +178,13 @@ func printList(projects []project) error {
 		return err
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tCREATED\tSTATUS")
+	if _, err := fmt.Fprintln(w, "NAME\tCREATED\tSTATUS"); err != nil {
+		return err
+	}
 	for _, p := range projects {
-		fmt.Fprintf(w, "%s\t%s\t%s\n", p.Name, p.Date, p.Status)
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\n", p.Name, p.Date, p.Status); err != nil {
+			return err
+		}
 	}
 	if err := w.Flush(); err != nil {
 		return err
