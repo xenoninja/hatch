@@ -326,6 +326,21 @@ func makeDurableDirectories(path string, mode os.FileMode) error {
 	}
 }
 
+// The test build can inject a directory sync failure at this filesystem boundary.
+var syncDirectoryHandle = func(f *os.File) error { return f.Sync() }
+
+func openSyncDirectory(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := syncDirectoryHandle(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func syncMoveParents(source, target string) error {
 	for _, parent := range []string{filepath.Dir(source), filepath.Dir(target)} {
 		if err := syncDirectory(parent); err != nil {
@@ -336,12 +351,11 @@ func syncMoveParents(source, target string) error {
 }
 
 func syncDirectory(path string) error {
-	f, err := os.Open(path)
+	f, err := openSyncDirectory(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return f.Sync()
+	return f.Close()
 }
 
 type directoryID struct{ device, inode string }

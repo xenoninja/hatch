@@ -367,3 +367,262 @@ func TestPromoteRetainsIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestPromotionRejectsUnreadableParentsBeforeMove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	for _, side := range []string{"source-parent", "destination-parent"} {
+		t.Run(side, func(t *testing.T) {
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			run(t, home, true, nil, "new", "example")
+			sourceParent := filepath.Join(home, "experiments")
+			source := filepath.Join(sourceParent, "2026-09-14-example")
+			if err := os.WriteFile(filepath.Join(source, "keep.txt"), []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			destParent := filepath.Join(home, "dest")
+			if err := os.Mkdir(destParent, 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(destParent, "target")
+			locked := destParent
+			if side == "source-parent" {
+				locked = sourceParent
+			}
+			// Writable and searchable (wx), but unreadable: rename would succeed
+			// while opening the directory to fsync fails.
+			if err := os.Chmod(locked, 0300); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(locked, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+			if f, err := os.Open(locked); err == nil {
+				f.Close()
+				t.Fatalf("fixture must deny opening %s", locked)
+			}
+			if _, err := os.Lstat(source); err != nil {
+				t.Fatalf("fixture must keep source searchable: %v", err)
+			}
+			contains(t, run(t, home, false, nil, "promote", "example", target), locked)
+			// Files must remain untouched and destination must not be created.
+			data, err := os.ReadFile(filepath.Join(source, "keep.txt"))
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("source changed: %q %v", data, err)
+			}
+			absent(t, target)
+			// Registry commands must remain unblocked even while permissions are still 0300.
+			contains(t, run(t, home, true, nil, "info", "example"), "Status: active", "Location: "+source)
+			contains(t, run(t, home, true, nil, "list"), "example", "active")
+			contains(t, run(t, home, true, nil, "status", "example", "completed"), "Status: completed")
+			contains(t, run(t, home, true, nil, "status", "example", "active"), "Status: active")
+			var createEnv []string
+			if side == "source-parent" {
+				config := filepath.Join(home, "config")
+				writeConfig(t, config, "experiments_dir = '"+filepath.Join(home, "other-experiments")+"'")
+				createEnv = []string{"XDG_CONFIG_HOME=" + config}
+			}
+			run(t, home, true, createEnv, "new", "other")
+			// Restoring read access allows promotion to succeed cleanly.
+			if err := os.Chmod(locked, 0700); err != nil {
+				t.Fatal(err)
+			}
+			run(t, home, true, nil, "promote", "example", target)
+			contains(t, run(t, home, true, nil, "info", "example"), "Status: promoted", "Location: "+target)
+			absent(t, source)
+			data, err = os.ReadFile(filepath.Join(target, "keep.txt"))
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("target contents: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestPromotionUsesPreopenedParentHandles(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	for _, side := range []string{"source-parent", "destination-parent"} {
+		t.Run(side, func(t *testing.T) {
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			run(t, home, true, nil, "new", "example")
+			sourceParent := filepath.Join(home, "experiments")
+			source := filepath.Join(sourceParent, "2026-09-14-example")
+			if err := os.WriteFile(filepath.Join(source, "keep.txt"), []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			destParent := filepath.Join(home, "dest")
+			if err := os.Mkdir(destParent, 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(destParent, "target")
+			locked := destParent
+			if side == "source-parent" {
+				locked = sourceParent
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(locked, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+			// Chmod immediately after renameExclusive: post-move sync must succeed
+			// using the pre-opened directory handle rather than reopening by path.
+			run(t, home, true, []string{"HATCH_TEST_CHMOD_AFTER_MOVE=" + locked}, "promote", "example", target)
+			if f, err := os.Open(locked); err == nil {
+				f.Close()
+				t.Fatalf("fixture did not remove read access from %s", locked)
+			}
+			absent(t, source)
+			data, err := os.ReadFile(filepath.Join(target, "keep.txt"))
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("target contents: %q %v", data, err)
+			}
+			contains(t, run(t, home, true, nil, "info", "example"), "Status: promoted", "Location: "+target)
+			contains(t, run(t, home, true, nil, "list"), "example", "promoted")
+		})
+	}
+}
+
+func TestPromotionParentSyncValidationAndPostMoveFailure(t *testing.T) {
+	for _, side := range []string{"source-parent", "destination-parent"} {
+		t.Run("pre-move/"+side, func(t *testing.T) {
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			run(t, home, true, nil, "new", "example")
+			sourceParent := filepath.Join(home, "experiments")
+			source := filepath.Join(sourceParent, "2026-09-14-example")
+			if err := os.WriteFile(filepath.Join(source, "keep.txt"), []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			destParent := filepath.Join(home, "dest")
+			if err := os.Mkdir(destParent, 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(destParent, "target")
+			failParent := destParent
+			if side == "source-parent" {
+				failParent = sourceParent
+			}
+			contains(t, run(t, home, false, []string{"HATCH_TEST_SYNC_FAIL_BEFORE_MOVE=" + failParent}, "promote", "example", target), failParent)
+			data, err := os.ReadFile(filepath.Join(source, "keep.txt"))
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("source changed: %q %v", data, err)
+			}
+			absent(t, target)
+			// Pre-move sync validation failed before recording intent: registry stays unblocked.
+			contains(t, run(t, home, true, nil, "info", "example"), "Status: active", "Location: "+source)
+			run(t, home, true, nil, "new", "other")
+			run(t, home, true, nil, "promote", "example", target)
+			contains(t, run(t, home, true, nil, "info", "example"), "Status: promoted", "Location: "+target)
+		})
+		t.Run("post-move/"+side, func(t *testing.T) {
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			run(t, home, true, nil, "new", "example")
+			sourceParent := filepath.Join(home, "experiments")
+			source := filepath.Join(sourceParent, "2026-09-14-example")
+			if err := os.WriteFile(filepath.Join(source, "keep.txt"), []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			destParent := filepath.Join(home, "dest")
+			if err := os.Mkdir(destParent, 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(destParent, "target")
+			failParent := destParent
+			if side == "source-parent" {
+				failParent = sourceParent
+			}
+			// Pre-open and move succeed, then post-move sync fails: must fail command,
+			// preserve moved files, and keep pending promotion intent until sync succeeds.
+			contains(t, run(t, home, false, []string{"HATCH_TEST_SYNC_FAIL_AFTER_MOVE=" + failParent}, "promote", "example", target), failParent)
+			absent(t, source)
+			data, err := os.ReadFile(filepath.Join(target, "keep.txt"))
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("moved files damaged: %q %v", data, err)
+			}
+			// While parent sync continues failing, restart recovery must not commit promotion.
+			for _, args := range [][]string{{"info", "example"}, {"list"}, {"new", "blocked"}, {"status", "example", "completed"}} {
+				contains(t, run(t, home, false, []string{"HATCH_TEST_SYNC_FAIL_BEFORE_MOVE=" + failParent}, args...), failParent)
+			}
+			// Once parent syncing succeeds, restart recovery finishes promotion durably.
+			contains(t, run(t, home, true, nil, "info", "example"), "Status: promoted", "Location: "+target)
+			run(t, home, true, nil, "new", "other")
+			data, err = os.ReadFile(filepath.Join(target, "keep.txt"))
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("recovered files damaged: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestInterruptedPromotionRecoveryRequiresSyncableParents(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	for _, side := range []string{"source-parent", "destination-parent"} {
+		t.Run(side, func(t *testing.T) {
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			run(t, home, true, nil, "new", "example")
+			sourceParent := filepath.Join(home, "experiments")
+			source := filepath.Join(sourceParent, "2026-09-14-example")
+			if err := os.WriteFile(filepath.Join(source, "keep.txt"), []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			destParent := filepath.Join(home, "dest")
+			if err := os.Mkdir(destParent, 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(destParent, "target")
+			out, err := invoke(home, []string{"HATCH_TEST_INTERRUPT=after-promotion-move"}, "promote", "example", target)
+			if err == nil || !strings.Contains(err.Error(), "86") {
+				t.Fatalf("fault did not fire: %s %v", out, err)
+			}
+			absent(t, source)
+			locked := destParent
+			if side == "source-parent" {
+				locked = sourceParent
+			}
+			if err := os.Chmod(locked, 0300); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(locked, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+			if f, err := os.Open(locked); err == nil {
+				f.Close()
+				t.Fatalf("fixture must deny opening %s", locked)
+			}
+			for _, args := range [][]string{{"info", "example"}, {"list"}, {"new", "blocked"}, {"status", "example", "completed"}} {
+				contains(t, run(t, home, false, nil, args...), locked)
+			}
+			if err := os.Chmod(locked, 0700); err != nil {
+				t.Fatal(err)
+			}
+			contains(t, run(t, home, true, nil, "info", "example"), "Status: promoted", "Location: "+target)
+			run(t, home, true, nil, "new", "other")
+			data, err := os.ReadFile(filepath.Join(target, "keep.txt"))
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("recovered files damaged: %q %v", data, err)
+			}
+		})
+	}
+}

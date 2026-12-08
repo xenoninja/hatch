@@ -12,9 +12,49 @@ import (
 // The test build can inject a kernel move failure at this filesystem boundary.
 var moveDirectory = renameExclusive
 
-func (s *store) completePromotion(name, source, target string, expected directoryID) error {
+type moveParents struct {
+	source *os.File
+	target *os.File
+}
+
+func openMoveParents(source, target string) (*moveParents, error) {
+	sourceParent, err := openSyncDirectory(filepath.Dir(source))
+	if err != nil {
+		return nil, fmt.Errorf("promotion source parent %s: %w", filepath.Dir(source), err)
+	}
+	targetParent, err := openSyncDirectory(filepath.Dir(target))
+	if err != nil {
+		sourceParent.Close()
+		return nil, fmt.Errorf("promotion destination parent %s: %w", filepath.Dir(target), err)
+	}
+	return &moveParents{source: sourceParent, target: targetParent}, nil
+}
+
+func (p *moveParents) sync() error {
+	if err := syncDirectoryHandle(p.source); err != nil {
+		return fmt.Errorf("promotion source parent %s: %w", p.source.Name(), err)
+	}
+	if err := syncDirectoryHandle(p.target); err != nil {
+		return fmt.Errorf("promotion destination parent %s: %w", p.target.Name(), err)
+	}
+	return nil
+}
+
+func (p *moveParents) close() {
+	if p == nil {
+		return
+	}
+	p.source.Close()
+	p.target.Close()
+}
+
+func (s *store) completePromotion(name, source, target string, expected directoryID, parents *moveParents) error {
 	// Sync both rename entries before committing the new registry location.
-	if err := syncMoveParents(source, target); err != nil {
+	if parents != nil {
+		if err := parents.sync(); err != nil {
+			return err
+		}
+	} else if err := syncMoveParents(source, target); err != nil {
 		return err
 	}
 	tx, err := s.db.Begin()
@@ -44,6 +84,10 @@ func (s *store) completePromotion(name, source, target string, expected director
 }
 
 func (s *store) reconcilePromotion() error {
+	return s.reconcilePromotionWithParents(nil)
+}
+
+func (s *store) reconcilePromotionWithParents(parents *moveParents) error {
 	var name, source, target string
 	var expected directoryID
 	err := s.db.QueryRow(`SELECT name,source,target,device,inode FROM pending_promotion WHERE singleton=1`).Scan(&name, &source, &target, &expected.device, &expected.inode)
@@ -67,7 +111,7 @@ func (s *store) reconcilePromotion() error {
 		return err
 	}
 	if errors.Is(sourceErr, os.ErrNotExist) && targetErr == nil && targetID == expected {
-		return s.completePromotion(name, source, target, expected)
+		return s.completePromotion(name, source, target, expected, parents)
 	}
 	return fmt.Errorf("uncertain interrupted promotion of %q: %s -> %s; files preserved, mutations blocked (pending evidence in registry); manual investigation required", name, source, target)
 }
@@ -217,6 +261,13 @@ func (s *store) promote(name, target string, trustLegacy bool) (project, error) 
 	if identity.device != parentID.device {
 		return p, fmt.Errorf("cross-filesystem promotion is not supported: %s -> %s", p.Location, target)
 	}
+	// Open and validate syncing of both parent directories before committing
+	// intent or moving files, and reuse those handles for the post-move sync.
+	parents, err := openMoveParents(p.Location, target)
+	if err != nil {
+		return p, err
+	}
+	defer parents.close()
 	actual, err := directoryIdentity(p.Location)
 	if err != nil {
 		return p, fmt.Errorf("promotion source %s: %w", p.Location, err)
@@ -231,13 +282,13 @@ func (s *store) promote(name, target string, trustLegacy bool) (project, error) 
 	if err := moveDirectory(p.Location, target); err != nil {
 		// Clear intent only when recovery can prove the original directory remains
 		// untouched and the destination is absent. Otherwise retain the evidence.
-		if recoveryErr := s.reconcilePromotion(); recoveryErr != nil {
+		if recoveryErr := s.reconcilePromotionWithParents(parents); recoveryErr != nil {
 			return p, fmt.Errorf("promotion move: %w; %v", err, recoveryErr)
 		}
 		return p, fmt.Errorf("promotion move %s -> %s (same filesystem required): %w", p.Location, target, err)
 	}
 	interrupt("after-promotion-move")
-	if err := s.reconcilePromotion(); err != nil {
+	if err := s.reconcilePromotionWithParents(parents); err != nil {
 		return p, err
 	}
 	interrupt("after-promotion-registry")

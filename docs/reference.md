@@ -253,7 +253,7 @@ Coordination assumes a local filesystem supporting SQLite locking, advisory lock
 
 ## Promotion safety and recovery
 
-Promotion holds the same registry lock as creation, status changes, inspection, and recovery. Before moving anything it verifies the source directory's device/inode against the project's persisted identity (or requires `--trust-legacy-directory` once for legacy records) and durably records the project name, source, exact destination, and verified source device/inode identity. After the rename, Hatch verifies the destination directory identity and source absence, syncs both parent directories, and commits the status/location update (persisting the verified device/inode) and intent deletion together.
+Promotion holds the same registry lock as creation, status changes, inspection, and recovery. Before recording intent or moving anything, Hatch verifies the source directory's device/inode against the project's persisted identity (or requires `--trust-legacy-directory` once for legacy records), opens and validates syncing of both parent directories, and durably records the project name, source, exact destination, and verified source device/inode identity. After the rename, Hatch verifies the destination directory identity and source absence, syncs both pre-opened parent handles, and commits the status/location update (persisting the verified device/inode) and intent deletion together.
 
 On the next registry command, even with changed configuration:
 
