@@ -23,8 +23,10 @@ Commands:
   hatch cd <name>                     Enter a project (requires shell integration)
   hatch shell-init <bash|zsh|fish>    Print shell initialization code
   hatch status <name> <status>        Update progress without changing files
-  hatch promote <name> <target-path>  Move a project out of experiments
-  hatch remove <name> [--force]       Move to trash and stop tracking
+  hatch promote <name> <target-path> [--trust-legacy-directory]
+                                      Move a project out of experiments
+  hatch remove <name> [--force] [--trust-legacy-directory]
+                                      Move to trash and stop tracking
   hatch help                          Show this help
   hatch --version                     Show version (also: hatch version)
 
@@ -41,6 +43,10 @@ Statuses:
   Switch freely between these. Promoted projects stay listed, but cannot
   be changed or removed through Hatch.
 
+  --trust-legacy-directory allows one-time promotion or removal of a legacy
+  record created before directory identity tracking; it never overrides a
+  recorded identity mismatch.
+
 Path lookup fails with an error on stderr and no stdout if the name is
 unknown, the location is unavailable, or recovery is uncertain.
 
@@ -55,7 +61,7 @@ Enter is required for one match and does nothing with zero matches.
 Changed or relocated selections refresh results and require another Enter.
 Run hatch cd --help for shell setup; reload the integration after upgrading.
 
-More details: https://github.com/xenoninja/hatch/blob/main/docs/reference.md
+More details: https://github.com/xenoninja/hatch/blob/HEAD/docs/reference.md
 `
 
 // Execute runs a Hatch command with the given command-line arguments.
@@ -65,20 +71,20 @@ func Execute(args []string) error {
 	}
 	var usage string
 	var wantArgs int
-	var listing, changingStatus, promoting, removing, force bool
+	var listing, changingStatus, promoting, removing, force, trustLegacy bool
 	switch args[0] {
 	case "help", "--help", "-h":
 		if len(args) != 1 {
 			return fmt.Errorf("expected hatch %s; use hatch --help", args[0])
 		}
-		fmt.Printf("hatch %s\n\n%s", version(), help)
-		return nil
+		_, err := fmt.Fprintf(os.Stdout, "hatch %s\n\n%s", version(), help)
+		return err
 	case "version", "--version":
 		if len(args) != 1 {
 			return fmt.Errorf("expected hatch %s; use hatch --help", args[0])
 		}
-		fmt.Printf("hatch %s\n", version())
-		return nil
+		_, err := fmt.Fprintf(os.Stdout, "hatch %s\n", version())
+		return err
 	case "cd", "shell-init":
 		return shellCommand(args)
 	case "new", "info", "path":
@@ -88,24 +94,37 @@ func Execute(args []string) error {
 	case "status":
 		usage, wantArgs, changingStatus = "status <name> <status>", 3, true
 	case "promote":
-		usage, wantArgs, promoting = "promote <name> <target-path>", 3, true
-	case "remove":
-		usage, wantArgs, removing = "remove <name> [--force]", 2, true
-		if len(args) == 3 {
-			if args[1] == "--force" {
-				args = []string{"remove", args[2]}
-				force = true
-			} else if args[2] == "--force" {
-				args = args[:2]
-				force = true
+		usage, wantArgs, promoting = "promote <name> <target-path> [--trust-legacy-directory]", 3, true
+		filtered := []string{args[0]}
+		for _, arg := range args[1:] {
+			if arg == "--trust-legacy-directory" && !trustLegacy {
+				trustLegacy = true
+				continue
 			}
+			filtered = append(filtered, arg)
 		}
+		args = filtered
+	case "remove":
+		usage, wantArgs, removing = "remove <name> [--force] [--trust-legacy-directory]", 2, true
+		filtered := []string{args[0]}
+		for _, arg := range args[1:] {
+			if arg == "--force" && !force {
+				force = true
+				continue
+			}
+			if arg == "--trust-legacy-directory" && !trustLegacy {
+				trustLegacy = true
+				continue
+			}
+			filtered = append(filtered, arg)
+		}
+		args = filtered
 	default:
 		return fmt.Errorf("unknown command %q\nRun 'hatch help' for available commands and examples.", args[0])
 	}
-	if !force && len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
-		fmt.Printf("hatch %s\n\n%s", version(), help)
-		return nil
+	if !force && !trustLegacy && len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+		_, err := fmt.Fprintf(os.Stdout, "hatch %s\n\n%s", version(), help)
+		return err
 	}
 	if len(args) != wantArgs {
 		return fmt.Errorf("expected hatch %s; use hatch %s --help", usage, args[0])
@@ -120,6 +139,9 @@ func Execute(args []string) error {
 	root, experiments, err := storageDirectories()
 	if err != nil {
 		return err
+	}
+	if removing {
+		return removeProject(root, experiments, name, force, trustLegacy)
 	}
 	store, err := openStore(root, experiments, args[0] == "new")
 	if err != nil {
@@ -142,14 +164,11 @@ func Execute(args []string) error {
 		}
 		return printList(projects)
 	}
-	if removing {
-		return store.remove(name, force)
-	}
 	var p project
 	if args[0] == "new" {
 		p, err = store.create(name, now().In(time.Local).Format("2006-01-02"))
 	} else if promoting {
-		p, err = store.promote(name, args[2])
+		p, err = store.promote(name, args[2], trustLegacy)
 	} else if changingStatus {
 		p, err = store.changeStatus(name, args[2])
 	} else {
@@ -165,7 +184,9 @@ func Execute(args []string) error {
 		_, err := fmt.Fprintln(os.Stdout, p.Location)
 		return err
 	}
-	fmt.Printf("Name: %s\nCreated: %s\nStatus: %s\nLocation: %s\n", p.Name, p.Date, p.Status, p.Location)
+	if _, err := fmt.Fprintf(os.Stdout, "Name: %s\nCreated: %s\nStatus: %s\nLocation: %s\n", p.Name, p.Date, p.Status, p.Location); err != nil {
+		return err
+	}
 	warnLocation(p)
 	return nil
 }
@@ -176,9 +197,13 @@ func printList(projects []project) error {
 		return err
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tCREATED\tSTATUS")
+	if _, err := fmt.Fprintln(w, "NAME\tCREATED\tSTATUS"); err != nil {
+		return err
+	}
 	for _, p := range projects {
-		fmt.Fprintf(w, "%s\t%s\t%s\n", p.Name, p.Date, p.Status)
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\n", p.Name, p.Date, p.Status); err != nil {
+			return err
+		}
 	}
 	if err := w.Flush(); err != nil {
 		return err

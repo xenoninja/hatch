@@ -13,6 +13,13 @@ import (
 // returns; an empty metadata body preserves that platform's recovery behavior.
 type recordTrashPlan func(target, info string) error
 
+// preMoveTrashError wraps a synchronous failure verified to have occurred before
+// moving the source directory and with no Hatch-owned trash metadata left behind.
+type preMoveTrashError struct{ err error }
+
+func (e preMoveTrashError) Error() string { return e.err.Error() }
+func (e preMoveTrashError) Unwrap() error { return e.err }
+
 func trashInfoPath(target string) string {
 	return filepath.Join(filepath.Dir(filepath.Dir(target)), "info", filepath.Base(target)+".trashinfo")
 }

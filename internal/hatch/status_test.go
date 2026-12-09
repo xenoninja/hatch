@@ -11,7 +11,7 @@ import (
 func TestStatusMissingLocationAndChangedConfiguration(t *testing.T) {
 	for _, replacement := range []string{"missing", "file"} {
 		t.Run(replacement, func(t *testing.T) {
-			home := t.TempDir()
+			home := resolvedTempDir(t)
 			run(t, home, true, nil, "new", "experiment")
 			location := filepath.Join(home, "experiments", "2026-09-14-experiment")
 			if err := os.Remove(location); err != nil {
@@ -73,7 +73,7 @@ func TestStatusPendingRecovery(t *testing.T) {
 }
 
 func TestConcurrentStatusUpdates(t *testing.T) {
-	home := t.TempDir()
+	home := resolvedTempDir(t)
 	run(t, home, true, nil, "new", "experiment")
 	location := filepath.Join(home, "experiments", "2026-09-14-experiment")
 	sentinel := filepath.Join(location, "valuable.txt")
@@ -166,7 +166,7 @@ func TestStatusTransitions(t *testing.T) {
 	for _, from := range []string{"active", "completed", "abandoned"} {
 		for _, to := range []string{"active", "completed", "abandoned"} {
 			t.Run(from+"-to-"+to, func(t *testing.T) {
-				home := t.TempDir()
+				home := resolvedTempDir(t)
 				run(t, home, true, nil, "new", "experiment")
 				location := filepath.Join(home, "experiments", "2026-09-14-experiment")
 				sentinel := filepath.Join(location, "valuable.txt")

@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/hinshun/vt10x"
+	"golang.org/x/sys/unix"
 )
 
 // Drive the installed shell function on a real terminal, recording cwd and
@@ -884,5 +888,481 @@ func TestBrowserLifecycleAndLiteralPaths(t *testing.T) {
 			s.send("\x0e\x0e\r")
 			contains(t, s.finish(home, false), "cd:")
 		})
+	}
+}
+
+func normalizeStty(value string) string {
+	// PENDIN is a transient kernel flag: macOS sets it on tcsetattr.
+	return regexp.MustCompile(`-?\bpendin\b`).ReplaceAllString(value, "")
+}
+
+func sttyState(t *testing.T, tty *os.File) string {
+	t.Helper()
+	cmd := exec.Command("stty", "-a")
+	cmd.Stdin = tty
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("stty -a: %v (%s)", err, out)
+	}
+	return string(out)
+}
+
+func TestBrowserTerminationSignalCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"SIGTERM", syscall.SIGTERM},
+		{"SIGINT", syscall.SIGINT},
+		{"SIGHUP", syscall.SIGHUP},
+		{"SIGQUIT", syscall.SIGQUIT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := browserHome(t)
+			run(t, home, true, nil, "new", "alpha")
+			run(t, home, true, nil, "new", "beta")
+
+			ptmx, tty, err := pty.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ttyClosed := false
+			closeTTY := func() {
+				if !ttyClosed {
+					ttyClosed = true
+					_ = tty.Close()
+				}
+			}
+			t.Cleanup(func() {
+				closeTTY()
+				_ = ptmx.Close()
+			})
+			if err := pty.Setsize(ptmx, &pty.Winsize{Rows: 30, Cols: 120}); err != nil {
+				t.Fatal(err)
+			}
+
+			beforeStty := sttyState(t, tty)
+			beforeFlags, err := unix.FcntlInt(tty.Fd(), unix.F_GETFL, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var mu sync.Mutex
+			var output strings.Builder
+			changed := make(chan struct{}, 1)
+			readerDone := make(chan struct{})
+			go func() {
+				defer close(readerDone)
+				buf := make([]byte, 4096)
+				for {
+					n, readErr := ptmx.Read(buf)
+					if n > 0 {
+						mu.Lock()
+						output.Write(buf[:n])
+						mu.Unlock()
+						select {
+						case changed <- struct{}{}:
+						default:
+						}
+					}
+					if readErr != nil {
+						return
+					}
+				}
+			}()
+			screen := func() vt10x.Terminal {
+				mu.Lock()
+				raw := output.String()
+				mu.Unlock()
+				term := vt10x.New(vt10x.WithSize(120, 30))
+				if _, err := term.Write([]byte(raw)); err != nil {
+					t.Fatal(err)
+				}
+				return term
+			}
+			waitScreen := func(check func(vt10x.Terminal) bool) vt10x.Terminal {
+				timer := time.NewTimer(8 * time.Second)
+				defer timer.Stop()
+				for {
+					s := screen()
+					if check(s) {
+						return s
+					}
+					select {
+					case <-changed:
+					case <-timer.C:
+						t.Fatalf("unexpected screen: %q", s.String())
+					}
+				}
+			}
+
+			var stdout bytes.Buffer
+			cmd := command(home, []string{"HATCH_SHELL_NAVIGATION=1", "TERM=xterm-256color"})
+			cmd.Stdin = tty
+			cmd.Stderr = tty
+			cmd.Stdout = &stdout
+			var resetCh chan os.Signal
+			if signal.Ignored(tc.sig) {
+				// execve preserves SIG_IGN, whereas caught signals reset to SIG_DFL in the child.
+				resetCh = make(chan os.Signal, 1)
+				signal.Notify(resetCh, tc.sig)
+			}
+			err = cmd.Start()
+			if resetCh != nil {
+				signal.Stop(resetCh)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			t.Cleanup(func() {
+				if cmd.Process != nil {
+					_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+				}
+			})
+
+			waitScreen(func(s vt10x.Terminal) bool {
+				return strings.Contains(s.String(), "Search:") && strings.Contains(s.String(), "> alpha")
+			})
+			if _, err := ptmx.WriteString("ALP"); err != nil {
+				t.Fatal(err)
+			}
+			openScreen := waitScreen(func(s vt10x.Terminal) bool {
+				return strings.Contains(s.String(), "Search: ALP") && strings.Contains(s.String(), "> alpha")
+			})
+			if openScreen.CursorVisible() {
+				t.Fatal("expected cursor to be hidden while picker is open")
+			}
+			if during := normalizeStty(sttyState(t, tty)); during == normalizeStty(beforeStty) {
+				t.Fatalf("expected raw mode while picker is open: %q", during)
+			}
+
+			if err := syscall.Kill(cmd.Process.Pid, tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			var waitErr error
+			select {
+			case waitErr = <-done:
+			case <-time.After(8 * time.Second):
+				t.Fatalf("picker did not exit on %s while waiting for input", tc.name)
+			}
+
+			afterStty := sttyState(t, tty)
+			afterFlags, err := unix.FcntlInt(tty.Fd(), unix.F_GETFL, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeTTY()
+			select {
+			case <-readerDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out draining PTY output")
+			}
+
+			if waitErr == nil {
+				t.Fatalf("%s was swallowed: picker exited cleanly", tc.name)
+			}
+			exitErr, ok := waitErr.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("unexpected wait error type %T: %v", waitErr, waitErr)
+			}
+			ws, ok := exitErr.Sys().(syscall.WaitStatus)
+			if !ok {
+				t.Fatalf("unexpected wait status %T", exitErr.Sys())
+			}
+			if tc.sig == syscall.SIGQUIT {
+				if !(ws.Signaled() && ws.Signal() == syscall.SIGQUIT) && ws.ExitStatus() == 0 {
+					t.Fatalf("SIGQUIT was swallowed: wait status %v", ws)
+				}
+			} else if !ws.Signaled() || ws.Signal() != tc.sig {
+				t.Fatalf("expected termination by %s, got signaled=%v signal=%v exit=%d", tc.name, ws.Signaled(), ws.Signal(), ws.ExitStatus())
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("expected empty stdout on %s, got %q", tc.name, stdout.String())
+			}
+			if normalizeStty(afterStty) != normalizeStty(beforeStty) {
+				t.Fatalf("terminal settings not restored after %s:\nbefore: %q\nafter:  %q", tc.name, beforeStty, afterStty)
+			}
+			if (afterFlags & unix.O_NONBLOCK) != (beforeFlags & unix.O_NONBLOCK) {
+				t.Fatalf("O_NONBLOCK changed on shared tty: %#x -> %#x", beforeFlags, afterFlags)
+			}
+			finalScreen := screen()
+			if !finalScreen.CursorVisible() {
+				t.Fatalf("picker left cursor hidden after %s", tc.name)
+			}
+			if strings.Contains(finalScreen.String(), "Search:") || strings.Contains(finalScreen.String(), "> alpha") {
+				t.Fatalf("picker view was not cleared after %s: %q", tc.name, finalScreen.String())
+			}
+			if tc.sig != syscall.SIGQUIT && strings.Contains(finalScreen.String(), "hatch:") {
+				t.Fatalf("unexpected diagnostic after %s: %q", tc.name, finalScreen.String())
+			}
+		})
+	}
+}
+
+func startBrowserRecordingPID(t *testing.T, shell, home string) *browserSession {
+	t.Helper()
+	wrapperDir := t.TempDir()
+	wrapper := filepath.Join(wrapperDir, "hatch")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s' \"$$\" > \"$HATCH_TERMINAL_FILES/pid\"\nexec %q \"$@\"\n", binary)
+	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	init := run(t, home, true, nil, "shell-init", shell)
+	shellScript := init + "\nstty -a > \"$HATCH_TERMINAL_FILES/before\"\nprintf 'PROMPT> '\nhatch\nresult=$?\nprintf '%s' \"$PWD\" > \"$HATCH_TERMINAL_FILES/cwd\"\nstty -a > \"$HATCH_TERMINAL_FILES/after\"\nprintf 'HATCH_TEST_DONE\\n'\nexit \"$result\"\n"
+	flags := []string{"--noprofile", "--norc", "-i", "-c", shellScript}
+	if shell == "zsh" {
+		flags = []string{"-f", "-i", "-c", shellScript}
+	}
+	if shell == "fish" {
+		shellScript = init + "\nstty -a > \"$HATCH_TERMINAL_FILES/before\"\nprintf 'PROMPT> '\nhatch\nset -l result $status\nprintf '%s' \"$PWD\" > \"$HATCH_TERMINAL_FILES/cwd\"\nstty -a > \"$HATCH_TERMINAL_FILES/after\"\nprintf 'HATCH_TEST_DONE\\n'\nexit $result\n"
+		flags = []string{"--no-config", "--interactive", "-c", shellScript}
+	}
+	path, err := exec.LookPath(shell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &browserSession{t: t, files: t.TempDir(), changed: make(chan struct{}, 1), done: make(chan error, 1)}
+	s.cmd = exec.Command(path, flags...)
+	s.cmd.Dir = home
+	s.cmd.Env = append(command(home, nil).Env, "TERM=xterm-256color", "PATH="+wrapperDir+string(os.PathListSeparator)+filepath.Dir(binary)+string(os.PathListSeparator)+os.Getenv("PATH"), "HATCH_TERMINAL_FILES="+s.files)
+	s.terminal, err = pty.StartWithSize(s.cmd, &pty.Winsize{Rows: 30, Cols: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL); s.terminal.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, readErr := s.terminal.Read(buf)
+			if n > 0 {
+				s.mu.Lock()
+				s.output.Write(buf[:n])
+				s.mu.Unlock()
+				select {
+				case s.changed <- struct{}{}:
+				default:
+				}
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+	go func() { s.done <- s.cmd.Wait() }()
+	return s
+}
+
+func (s *browserSession) recordedPID() int {
+	s.t.Helper()
+	data, err := os.ReadFile(filepath.Join(s.files, "pid"))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		s.t.Fatalf("invalid pid %q: %v", data, err)
+	}
+	return pid
+}
+
+func TestBrowserShellTerminationSignal(t *testing.T) {
+	for _, shell := range []string{"bash", "zsh", "fish"} {
+		for _, tc := range []struct {
+			name string
+			sig  syscall.Signal
+		}{
+			{"SIGTERM", syscall.SIGTERM},
+			{"SIGINT", syscall.SIGINT},
+		} {
+			t.Run(shell+"-"+tc.name, func(t *testing.T) {
+				home := browserHome(t)
+				run(t, home, true, nil, "new", "alpha")
+				s := startBrowserRecordingPID(t, shell, home)
+				s.searchScreen("", "alpha", "alpha")
+				pid := s.recordedPID()
+				if err := syscall.Kill(pid, tc.sig); err != nil {
+					t.Fatal(err)
+				}
+				s.waitFor("HATCH_TEST_DONE")
+				var waitErr error
+				select {
+				case waitErr = <-s.done:
+				case <-time.After(8 * time.Second):
+					t.Fatal("shell did not exit after picker termination")
+				}
+				wantCode := 128 + int(tc.sig)
+				if got := exitCode(waitErr); got != wantCode {
+					t.Fatalf("shell exit code %d, want %d (err=%v, out=%q)", got, wantCode, waitErr, s.text())
+				}
+				read := func(name string) string {
+					data, err := os.ReadFile(filepath.Join(s.files, name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					return string(data)
+				}
+				if got := read("cwd"); got != home {
+					t.Fatalf("cwd %q, want %q", got, home)
+				}
+				if before, after := normalizeStty(read("before")), normalizeStty(read("after")); before != after {
+					t.Fatalf("terminal settings changed: %q -> %q", before, after)
+				}
+				terminal := s.screen()
+				if !terminal.CursorVisible() {
+					t.Fatal("browser left cursor hidden after signal")
+				}
+				if strings.Contains(terminal.String(), "Search:") || strings.Contains(terminal.String(), "> alpha") {
+					t.Fatalf("browser was not cleared after signal: %q", terminal.String())
+				}
+			})
+		}
+	}
+}
+
+func TestBrowserIgnoredSIGHUP(t *testing.T) {
+	home := browserHome(t)
+	run(t, home, true, nil, "new", "alpha")
+	wrapperDir := t.TempDir()
+	wrapper := filepath.Join(wrapperDir, "hatch")
+	wrapperScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s' \"$$\" > \"$HATCH_TERMINAL_FILES/pid\"\nexec %q \"$@\"\n", binary)
+	if err := os.WriteFile(wrapper, []byte(wrapperScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	init := run(t, home, true, nil, "shell-init", "bash")
+	shellScript := init + "\ntrap '' HUP\nstty -a > \"$HATCH_TERMINAL_FILES/before\"\nprintf 'PROMPT> '\nhatch\nresult=$?\nprintf '%s' \"$PWD\" > \"$HATCH_TERMINAL_FILES/cwd\"\nstty -a > \"$HATCH_TERMINAL_FILES/after\"\nprintf 'HATCH_TEST_DONE\\n'\nexit \"$result\"\n"
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &browserSession{t: t, files: t.TempDir(), changed: make(chan struct{}, 1), done: make(chan error, 1)}
+	s.cmd = exec.Command(bashPath, "--noprofile", "--norc", "-i", "-c", shellScript)
+	s.cmd.Dir = home
+	s.cmd.Env = append(command(home, nil).Env, "TERM=xterm-256color", "PATH="+wrapperDir+string(os.PathListSeparator)+filepath.Dir(binary)+string(os.PathListSeparator)+os.Getenv("PATH"), "HATCH_TERMINAL_FILES="+s.files)
+	s.terminal, err = pty.StartWithSize(s.cmd, &pty.Winsize{Rows: 30, Cols: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL); s.terminal.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, readErr := s.terminal.Read(buf)
+			if n > 0 {
+				s.mu.Lock()
+				s.output.Write(buf[:n])
+				s.mu.Unlock()
+				select {
+				case s.changed <- struct{}{}:
+				default:
+				}
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+	go func() { s.done <- s.cmd.Wait() }()
+
+	s.searchScreen("", "alpha", "alpha")
+	if err := syscall.Kill(s.recordedPID(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	s.send("A")
+	s.searchScreen("A", "alpha", "alpha")
+	s.send("\r")
+	s.finish(filepath.Join(home, "experiments", "2026-09-14-alpha"), true)
+}
+
+func TestBrowserSignalWatcherCleanup(t *testing.T) {
+	// Warm up os/signal's one-time global signal watcher goroutine before counting.
+	warm, err := watchBrowserSignals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig := warm.close(); sig != 0 {
+		t.Fatalf("unexpected signal %v", sig)
+	}
+	baseline := runtime.NumGoroutine()
+	for range 20 {
+		sigs, err := watchBrowserSignals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sig := sigs.close(); sig != 0 {
+			t.Fatalf("unexpected signal %v", sig)
+		}
+	}
+	if got := runtime.NumGoroutine(); got > baseline {
+		t.Fatalf("lingering goroutines after closing signal watchers: %d -> %d", baseline, got)
+	}
+
+	// Verify pollBrowserInput wakes immediately on SIGTERM while waiting for input.
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inR.Close()
+	defer inW.Close()
+
+	for _, timeout := range []time.Duration{-1, 5 * time.Second} {
+		sigs, err := watchBrowserSignals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		type pollResult struct {
+			ready       bool
+			interrupted bool
+			err         error
+		}
+		resCh := make(chan pollResult, 1)
+		go func() {
+			ready, interrupted, pollErr := pollBrowserInput(int(inR.Fd()), sigs.wakeFD, timeout)
+			resCh <- pollResult{ready: ready, interrupted: interrupted, err: pollErr}
+		}()
+		time.Sleep(20 * time.Millisecond)
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			sigs.close()
+			t.Fatal(err)
+		}
+		select {
+		case res := <-resCh:
+			if res.err != nil || res.ready || !res.interrupted {
+				sigs.close()
+				t.Fatalf("timeout=%v: got ready=%v interrupted=%v err=%v", timeout, res.ready, res.interrupted, res.err)
+			}
+		case <-time.After(2 * time.Second):
+			sigs.close()
+			t.Fatalf("timeout=%v: pollBrowserInput did not wake on SIGTERM", timeout)
+		}
+		if sig := sigs.close(); sig != syscall.SIGTERM {
+			t.Fatalf("timeout=%v: close returned %v, want SIGTERM", timeout, sig)
+		}
+	}
+
+	// Verify closing stops signal delivery to the watcher without lingering handlers.
+	probe := make(chan os.Signal, 1)
+	signal.Notify(probe, syscall.SIGTERM)
+	defer signal.Stop(probe)
+	sigs, err := watchBrowserSignals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig := sigs.close(); sig != 0 {
+		t.Fatalf("unexpected signal on close: %v", sig)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-probe:
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe did not receive SIGTERM after watcher closed")
+	}
+	select {
+	case leaked := <-sigs.ch:
+		t.Fatalf("lingering signal handler delivered %v after close", leaked)
+	default:
 	}
 }

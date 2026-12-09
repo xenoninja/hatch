@@ -11,7 +11,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
+
+var archiveTime = time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC)
 
 func main() {
 	version := flag.String("version", "", "release version (vMAJOR.MINOR.PATCH, optionally with a prerelease suffix)")
@@ -56,7 +59,9 @@ func build(version, out string) error {
 				return err
 			}
 			fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(data), name)
-			fmt.Println(path)
+			if _, err := fmt.Fprintln(os.Stdout, path); err != nil {
+				return err
+			}
 		}
 	}
 	return os.WriteFile(filepath.Join(out, "SHA256SUMS"), []byte(sums.String()), 0644)
@@ -75,14 +80,19 @@ func archive(path, binary string) error {
 	}{
 		{binary, "hatch", 0755},
 		{"README.md", "README.md", 0644},
+		{filepath.Join("docs", "reference.md"), "docs/reference.md", 0644},
 	} {
 		data, err := os.ReadFile(entry.source)
 		if err != nil {
 			return err
 		}
-		// Fixed ordering, zero timestamps and stored bytes avoid host metadata
-		// and compression differences in the package.
-		h := &zip.FileHeader{Name: entry.name, Method: zip.Store}
+		// Fixed ordering, a deterministic valid ZIP timestamp, and stored bytes
+		// avoid host metadata and compression differences in the package.
+		h := &zip.FileHeader{
+			Name:     entry.name,
+			Method:   zip.Store,
+			Modified: archiveTime,
+		}
 		h.SetMode(entry.mode)
 		dst, err := w.CreateHeader(h)
 		if err != nil {
