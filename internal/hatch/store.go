@@ -23,14 +23,31 @@ type store struct {
 	experiments string
 }
 
+// Only a missing directory entry permits initialization. A dangling link
+// can point to an existing registry on a temporarily unavailable volume.
+func registryExists(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("registry database %s: dangling symlink: %w", path, err)
+		} else if err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func openStore(root, experiments string, create bool) (*store, error) {
 	path := filepath.Join(root, "hatch.db")
-	if !create {
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		} else if err != nil {
-			return nil, err
-		}
+	exists, err := registryExists(path)
+	if err != nil || (!create && !exists) {
+		return nil, err
 	}
 	if create {
 		if err := makeDurableDirectories(root, 0700); err != nil {
@@ -45,17 +62,13 @@ func openStore(root, experiments string, create bool) (*store, error) {
 		lock.Close()
 		return nil, err
 	}
-	if !create {
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			lock.Close()
-			return nil, nil
-		} else if err != nil {
-			lock.Close()
-			return nil, err
-		}
+	exists, err = registryExists(path)
+	if err != nil || (!create && !exists) {
+		lock.Close()
+		return nil, err
 	}
 	mode := "rw"
-	if create {
+	if !exists {
 		mode = "rwc"
 	}
 	uri := url.URL{Scheme: "file", Path: path}

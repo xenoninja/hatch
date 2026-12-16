@@ -236,6 +236,10 @@ experiments_dir = "~/work/experiments"
 
 The registry and its lock live under `$XDG_DATA_HOME/hatch/`, defaulting to `~/.local/share/hatch/`. XDG homes must be absolute; unset, empty, or relative values use their respective defaults. XDG values are not shell-expanded by Hatch. Different data homes have independent registries; changing the data home does not copy or discover old records.
 
+In both XDG paths, Hatch resolves symlinks before applying `..`. This also applies to the Linux home trash. If an older version used a different directory for a path containing `symlink/..`, set the XDG variable to the absolute directory containing your existing data. Hatch does not move it automatically.
+
+If `hatch.db` is a dangling symlink, Hatch stops with an error. Restore the linked database or reconnect its volume before trying again. Hatch will not create a replacement database through the broken link.
+
 Changing `experiments_dir` affects only subsequently created projects. Existing projects and interrupted creations retain their stored absolute locations; no files are moved. Tracked locations, including missing locations, remain reserved: creation and promotion reject paths equal to, inside, or containing another tracked project, including symlink aliases. Promotion and removal also reject existing overlapping tracked locations before moving files, so an operation cannot indirectly move or trash another project. Inspection still reconciles pending operations in an existing registry, even after configuration changes. Invalid configuration fails before accessing storage; help remains available.
 
 Hatch never creates the configuration file or configuration directories. Help and inspection against an absent registry do not create data or experiments directories.

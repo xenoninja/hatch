@@ -178,7 +178,10 @@ func linuxTrashRoot(source string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	data := xdgHome("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	data, err := xdgHome("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	if err != nil {
+		return "", err
+	}
 	if err := makeDurableDirectories(data, 0700); err != nil {
 		return "", err
 	}

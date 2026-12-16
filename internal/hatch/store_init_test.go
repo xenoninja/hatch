@@ -421,6 +421,29 @@ func TestLegacySchemaMigrationRetainsRecordsAndPendingEvidence(t *testing.T) {
 	})
 }
 
+func TestDanglingRegistrySymlink(t *testing.T) {
+	home := resolvedTempDir(t)
+	path := testDBPath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(home, "registry.db")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"list"}, {"path", "alpha"}, {"new", "alpha"}} {
+		assertPath(t, home, nil, "", "dangling symlink", args...)
+		absent(t, target, filepath.Join(home, "experiments"))
+	}
+	// A restored registry can still be used through the same link.
+	if err := os.WriteFile(target, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(t, home, true, nil, "new", "alpha")
+	contains(t, run(t, home, true, nil, "list"), "alpha")
+	assertFullSchema(t, target)
+}
+
 func TestFreshInspectionSideEffectFreeWithExistingStorageDir(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, ".local", "share", "hatch")

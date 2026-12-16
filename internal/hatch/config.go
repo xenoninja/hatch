@@ -25,12 +25,19 @@ func storageDirectories() (root, experiments string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	root = filepath.Join(xdgHome("XDG_DATA_HOME", filepath.Join(home, ".local", "share")), "hatch")
-	return root, experiments, nil
+	data, err := xdgHome("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	if err != nil {
+		return "", "", err
+	}
+	return filepath.Join(data, "hatch"), experiments, nil
 }
 
 func experimentsDirectory(home string) (string, error) {
-	path := filepath.Join(xdgHome("XDG_CONFIG_HOME", filepath.Join(home, ".config")), "hatch", "config.toml")
+	configHome, err := xdgHome("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(configHome, "hatch", "config.toml")
 	directory := filepath.Join(home, "experiments")
 	configured := false
 
@@ -113,9 +120,18 @@ func resolveConfiguredDirectory(path string) (string, error) {
 }
 
 // XDG homes must be absolute; empty and relative values use the defaults.
-func xdgHome(name, fallback string) string {
-	if value := os.Getenv(name); filepath.IsAbs(value) {
-		return filepath.Clean(value)
+func xdgHome(name, fallback string) (string, error) {
+	value := os.Getenv(name)
+	if !filepath.IsAbs(value) {
+		return fallback, nil
 	}
-	return fallback
+	// Join would otherwise discard symlinks before resolving "..".
+	if !containsParentRef(splitPathComponents(value)) {
+		return filepath.Clean(value), nil
+	}
+	dir, err := resolveConfiguredDirectory(value)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s: %w", name, err)
+	}
+	return dir, nil
 }

@@ -223,6 +223,37 @@ func TestXDGStorage(t *testing.T) {
 	absent(t, filepath.Join(outside, "other"))
 }
 
+func TestXDGPathsResolveSymlinkBeforeParent(t *testing.T) {
+	home := resolvedTempDir(t)
+	real := filepath.Join(home, "real")
+	if err := os.MkdirAll(filepath.Join(real, "nested"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real/nested", filepath.Join(home, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, filepath.Join(real, "config"), "experiments_dir = '~/custom'")
+	env := []string{"XDG_CONFIG_HOME=" + home + "/alias/../config", "XDG_DATA_HOME=" + home + "/alias/../data"}
+	run(t, home, true, env, "list")
+	absent(t, filepath.Join(real, "data"))
+	want := filepath.Join(home, "custom", "2026-09-14-first")
+	contains(t, run(t, home, true, env, "new", "first"), "Location: "+want)
+	absent(t, filepath.Join(home, "data"), filepath.Join(home, "experiments"))
+	assertPath(t, home, []string{"XDG_DATA_HOME=" + filepath.Join(real, "data")}, want+"\n", "", "path", "first")
+}
+
+func TestXDGPathsRejectFileBeforeParent(t *testing.T) {
+	home := resolvedTempDir(t)
+	if err := os.WriteFile(filepath.Join(home, "file"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME"} {
+		env := []string{name + "=" + home + "/file/../other"}
+		assertPath(t, home, env, "", name, "new", "first")
+		absent(t, filepath.Join(home, "other"), filepath.Join(home, ".local"), filepath.Join(home, "experiments"))
+	}
+}
+
 func TestDefaultExperimentsResolveSymlink(t *testing.T) {
 	for _, kind := range []string{"no-config", "unset-key"} {
 		t.Run(kind, func(t *testing.T) {
