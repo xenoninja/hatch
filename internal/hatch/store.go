@@ -215,7 +215,7 @@ func existingSchemaTables(tx *sql.Tx) (map[string]bool, error) {
 	for _, table := range storeTables {
 		known[table.name] = true
 	}
-	rows, err := tx.Query(`SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'`)
+	rows, err := tx.Query(`SELECT type, name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'`)
 	if err != nil {
 		return nil, err
 	}
@@ -385,9 +385,7 @@ func (s *store) pendingProjectMatches(name, source string, expected directoryID)
 	if p.Location != source {
 		return false, nil
 	}
-	switch p.Status {
-	case "active", "completed", "abandoned":
-	default:
+	if err := guardMutableProject(p); err != nil {
 		return false, nil
 	}
 	recorded, hasRecorded, err := p.recordedIdentity()

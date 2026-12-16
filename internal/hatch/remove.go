@@ -169,7 +169,7 @@ func (s *store) inspectRemoval(name string, trustLegacy bool) (removalSnapshot, 
 	if err != nil {
 		return snap, err
 	}
-	if err := guardUnpromoted(snap.project); err != nil {
+	if err := guardMutableProject(snap.project); err != nil {
 		return snap, err
 	}
 	if err := s.guardIndependentLocation(snap.project.Location, name); err != nil {
@@ -244,7 +244,7 @@ func (s *store) revalidateRemoval(snapshot removalSnapshot) error {
 	if current.sequence != snapshot.sequence {
 		return fmt.Errorf("removal target %q changed while awaiting confirmation: project was replaced; confirmation rejected", snapshot.project.Name)
 	}
-	if err := guardUnpromoted(current.project); err != nil {
+	if err := guardMutableProject(current.project); err != nil {
 		return fmt.Errorf("removal target %q changed while awaiting confirmation: %w", snapshot.project.Name, err)
 	}
 	if current.project.Location != snapshot.project.Location || current.project.Date != snapshot.project.Date {

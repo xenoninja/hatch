@@ -75,6 +75,28 @@ func TestPromotionHelpAndUsage(t *testing.T) {
 	}
 }
 
+func TestPromotionRejectsFlagsAsDestinations(t *testing.T) {
+	home := resolvedTempDir(t)
+	run(t, home, true, nil, "new", "example")
+	for _, flag := range []string{"--help", "-h", "--force", "--typo"} {
+		cmd := command(home, nil, "promote", "example", flag)
+		cmd.Dir = home
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("accepted %q as destination: %s", flag, out)
+		}
+		contains(t, string(out), "hatch promote --help")
+		absent(t, filepath.Join(home, flag))
+	}
+	// An explicit relative path still allows a directory named like a flag.
+	cmd := command(home, nil, "promote", "example", "./--help")
+	cmd.Dir = home
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("explicit relative destination: %s: %v", out, err)
+	}
+	contains(t, run(t, home, true, nil, "path", "example"), filepath.Join(home, "--help"))
+}
+
 func TestPromotionRejectsCaseAlias(t *testing.T) {
 	home := t.TempDir()
 	run(t, home, true, nil, "new", "example")

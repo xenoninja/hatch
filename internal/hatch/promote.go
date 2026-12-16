@@ -214,7 +214,7 @@ func (s *store) promote(name, target string, trustLegacy bool) (project, error) 
 	if err != nil {
 		return p, err
 	}
-	if err := guardUnpromoted(p); err != nil {
+	if err := guardMutableProject(p); err != nil {
 		return p, err
 	}
 	if err := s.guardIndependentLocation(p.Location, name); err != nil {

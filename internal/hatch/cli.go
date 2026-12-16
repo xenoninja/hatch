@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"text/tabwriter"
 	"time"
 )
@@ -128,6 +129,9 @@ func Execute(args []string) error {
 	}
 	if len(args) != wantArgs {
 		return fmt.Errorf("expected hatch %s; use hatch %s --help", usage, args[0])
+	}
+	if promoting && strings.HasPrefix(args[2], "-") {
+		return fmt.Errorf("unexpected promotion option %q: prefix a path starting with '-' with ./ or use hatch promote --help", args[2])
 	}
 	var name string
 	if !listing {

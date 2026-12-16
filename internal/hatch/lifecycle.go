@@ -6,11 +6,15 @@ import (
 	"fmt"
 )
 
-func guardUnpromoted(p project) error {
-	if p.Status == "promoted" {
+func guardMutableProject(p project) error {
+	switch p.Status {
+	case "active", "completed", "abandoned":
+		return nil
+	case "promoted":
 		return fmt.Errorf("experimental project %q is already promoted: its status is terminal", p.Name)
+	default:
+		return fmt.Errorf("experimental project %q has invalid stored status %q", p.Name, p.Status)
 	}
-	return nil
 }
 
 // changeStatus runs under the store's shared mutation lock. Reclassification
@@ -39,7 +43,7 @@ func (s *store) changeStatus(name, status string) (project, error) {
 	if err != nil {
 		return p, err
 	}
-	if err := guardUnpromoted(p); err != nil {
+	if err := guardMutableProject(p); err != nil {
 		return p, err
 	}
 	if _, err := tx.Exec(`UPDATE projects SET status=? WHERE name=?`, status, name); err != nil {

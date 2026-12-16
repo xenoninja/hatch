@@ -172,6 +172,8 @@ never cause an empty-path directory change. The shell performs the final built-i
 
 Switch freely among active, completed, and abandoned. Repeating the current non-promoted status succeeds. Status changes update only the registry, preserving identity, immutable creation date, current location, creation order, and all files. Missing or non-directory locations warn without preventing reclassification or introducing another status. Unknown names, invalid statuses, and direct assignment of promoted fail with nonzero errors.
 
+If a project's stored status is unrecognized, Hatch refuses status changes, promotion, and removal for that project. You can still inspect the record with `hatch info`.
+
 Status changes use the shared mutation lock, pending-recovery guard, and a SQLite transaction. An interruption before commit leaves the previous status; after commit the new status persists. No filesystem move or pending status operation is needed.
 
 ## Promotion
@@ -179,6 +181,8 @@ Status changes use the shared mutation lock, pending-recovery guard, and a SQLit
 `hatch promote <name> <target-path> [--trust-legacy-directory]` moves an active, completed, or abandoned experimental project to an external destination. It preserves all existing contents without scaffolding changes, the name, creation date, and list order. `info` then reports terminal status `promoted` and the full new location; `list` still includes the project. Its name stays reserved, and subsequent promotion or status changes fail—even if the promoted files later disappear. Hatch does not track subsequent lifecycle changes at the destination.
 
 The target is the **exact final location**, not a containing directory. Absolute paths and paths relative to the working directory are accepted; the stored destination is absolute with parent symlinks resolved. The parent must already exist and the final target must be absent, including dangling symlinks. Hatch never creates missing parents, merges directories, or overwrites destinations. Missing, non-directory, or symlink source projects fail clearly. Destinations inside the current experiments directory or the source project are rejected, including symlink aliases and sources retained from an older configuration.
+
+Prefix a relative destination starting with `-` with `./` so Hatch can distinguish it from an option. For example, `hatch promote demo ./--help` moves `demo` to a directory named `--help`. Supplying `--help` as the destination without the prefix fails without moving files.
 
 Before recording intent or moving files, promotion verifies that the source directory's device/inode matches the identity persisted when the project was created. If a different directory now occupies the tracked path, promotion refuses and leaves the replacement directory and tracking record untouched.
 

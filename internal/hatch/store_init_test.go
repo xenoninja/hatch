@@ -41,7 +41,7 @@ func rawTableNames(t *testing.T, path string) []string {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,6 +539,19 @@ func TestMalformedDatabasesNotMasked(t *testing.T) {
 			wantText: "malformed registry database",
 			checkRaw: func(t *testing.T, dbPath string, _ []byte) {
 				if got := strings.Join(rawTableNames(t, dbPath), ","); got != "bookmarks" {
+					t.Fatalf("unrelated database was modified: tables=%q", got)
+				}
+			},
+		},
+		{
+			name: "unrelated-table-with-sqlite-prefix",
+			setup: func(t *testing.T, dbPath string) []byte {
+				execRawSQLite(t, dbPath, `CREATE TABLE sqlitecache (id INTEGER PRIMARY KEY)`)
+				return nil
+			},
+			wantText: "malformed registry database",
+			checkRaw: func(t *testing.T, dbPath string, _ []byte) {
+				if got := strings.Join(rawTableNames(t, dbPath), ","); got != "sqlitecache" {
 					t.Fatalf("unrelated database was modified: tables=%q", got)
 				}
 			},
