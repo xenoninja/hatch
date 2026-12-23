@@ -470,7 +470,7 @@ func TestRecoveryChecksPersistedAndLegacyIdentity(t *testing.T) {
 		if err := os.MkdirAll(source, 0755); err != nil {
 			t.Fatal(err)
 		}
-		id, err := directoryIdentity(source)
+		id, err := readDirectoryIdentity(source, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -617,4 +617,57 @@ func TestRecoveryChecksPersistedAndLegacyIdentity(t *testing.T) {
 		contains(t, run(t, home, false, nil, "remove", "broken", "--force"), "incomplete recorded directory identity")
 		contains(t, run(t, home, false, nil, "remove", "broken", "--force", "--trust-legacy-directory"), "incomplete recorded directory identity")
 	})
+}
+
+func TestRecoveryChecksNumericPendingIdentity(t *testing.T) {
+	for _, op := range []struct {
+		name, point, targetName, result string
+	}{
+		{"creation", "before-registry", "", "active"},
+		{"promotion", "after-promotion-move", "promoted", "promoted"},
+		{"removal", "after-trash-receipt", "trashed", "No experimental projects"},
+	} {
+		t.Run(op.name, func(t *testing.T) {
+			home := resolvedTempDir(t)
+			source := filepath.Join(home, "experiments", "2026-09-14-example")
+			controls := []string{"HATCH_TEST_INTERRUPT=" + op.point}
+			current := source
+			if op.targetName != "" {
+				run(t, home, true, nil, "new", "example")
+				current = filepath.Join(home, op.targetName)
+			}
+			switch op.name {
+			case "creation":
+				run(t, home, false, controls, "new", "example")
+			case "promotion":
+				run(t, home, false, controls, "promote", "example", current)
+			case "removal":
+				controls = append(controls, "HATCH_TEST_TRASH_TARGET="+current)
+				run(t, home, false, controls, "remove", "example", "--force")
+			}
+			id, err := readDirectoryIdentity(current, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db := openRawDB(t, home)
+			setDevice := func(device string) {
+				t.Helper()
+				if _, err := db.Exec(`UPDATE pending_`+op.name+` SET device=? WHERE singleton=1`, device); err != nil {
+					t.Fatal(err)
+				}
+				// A pre-upgrade project and its pending move stored the same device.
+				if _, err := db.Exec(`UPDATE projects SET device=? WHERE name='example'`, device); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wrongDevice := "0"
+			if id.device == wrongDevice {
+				wrongDevice = "1"
+			}
+			setDevice(wrongDevice)
+			contains(t, run(t, home, false, nil, "list"), "uncertain interrupted "+op.name)
+			setDevice(id.device)
+			contains(t, run(t, home, true, nil, "list"), op.result)
+		})
+	}
 }

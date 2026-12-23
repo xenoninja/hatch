@@ -26,7 +26,7 @@ func TestAtomicMigrationPreservesLegacyPendingPromotionAndUpdatesIdentity(t *tes
 	if err := os.WriteFile(filepath.Join(target, "keep.txt"), []byte("moved"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	id, err := directoryIdentity(target)
+	id, err := readDirectoryIdentity(target, false)
 	if err != nil {
 		t.Fatal(err)
 	}

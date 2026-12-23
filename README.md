@@ -165,7 +165,7 @@ Hatch stores its registry at `~/.local/share/hatch/hatch.db` and respects `XDG_C
 ## Your files come first
 
 - Existing destinations are never overwritten or merged.
-- Hatch persists each created project directory's device/inode identity and checks it before promotion, trashing (including after confirmation), and recovery. Replacement directories at a tracked path are left untouched.
+- Hatch persists each created project directory's volume and inode and checks them before promotion, trashing (including after confirmation), and recovery. New macOS records use the volume UUID when available so the check survives a reboot. Replacement directories at a tracked path are left untouched.
 - Existing registries upgrade compatibly without guessing directory identity. For legacy records created before identity tracking, pass `--trust-legacy-directory` once after inspecting the directory to allow promotion or trash removal. It never overrides a recorded identity mismatch.
 - Promotion requires an existing parent directory and a destination on the **same filesystem** as the experiment.
 - Removal uses native trash. On Linux, only home trash on the **same filesystem** is supported; unsupported or unsafe trash locations cause an error, not permanent deletion.

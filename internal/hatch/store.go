@@ -412,6 +412,18 @@ func (s *store) pendingProjectMatches(name, source string, expected directoryID)
 }
 
 func directoryIdentity(path string) (directoryID, error) {
+	return readDirectoryIdentity(path, true)
+}
+
+// Existing records and intents with a numeric device ID must still be checked
+// against that ID. An inode alone cannot identify the original volume.
+func directoryIdentityFor(path string, expected directoryID) (directoryID, error) {
+	return readDirectoryIdentity(path, expected.device == "" || strings.HasPrefix(expected.device, volumeUUIDPrefix))
+}
+
+const volumeUUIDPrefix = "uuid:"
+
+func readDirectoryIdentity(path string, persistent bool) (directoryID, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return directoryID{}, err
@@ -420,7 +432,17 @@ func directoryIdentity(path string) (directoryID, error) {
 		return directoryID{}, fmt.Errorf("not a directory: %s", path)
 	}
 	stat := info.Sys().(*syscall.Stat_t)
-	return directoryID{fmt.Sprint(stat.Dev), fmt.Sprint(stat.Ino)}, nil
+	id := directoryID{fmt.Sprint(stat.Dev), fmt.Sprint(stat.Ino)}
+	if persistent {
+		uuid, err := directoryVolumeUUID(path, info)
+		if err != nil {
+			return directoryID{}, err
+		}
+		if uuid != "" {
+			id.device = volumeUUIDPrefix + uuid
+		}
+	}
+	return id, nil
 }
 
 func fileIdentity(path string) (directoryID, error) {
@@ -523,12 +545,13 @@ func (s *store) reconcile() error {
 	if err != nil {
 		return err
 	}
-	actual, err := directoryIdentity(p.Location)
+	expected := directoryID{dev.String, ino.String}
+	actual, err := directoryIdentityFor(p.Location, expected)
 	if errors.Is(err, os.ErrNotExist) && !dev.Valid && !ino.Valid {
 		_, err = s.db.Exec(`DELETE FROM pending_creation WHERE singleton=1`)
 		return err
 	}
-	if err != nil || !dev.Valid || !ino.Valid || dev.String == "" || ino.String == "" || actual != (directoryID{dev.String, ino.String}) {
+	if err != nil || !dev.Valid || !ino.Valid || dev.String == "" || ino.String == "" || actual != expected {
 		return fmt.Errorf("uncertain interrupted creation of %q at %s; files preserved, mutations blocked (pending evidence in registry); manual investigation required", p.Name, p.Location)
 	}
 	p.Status = "active"
