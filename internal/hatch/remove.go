@@ -128,13 +128,13 @@ func (s *store) reconcileRemoval() error {
 	if !matches {
 		return errors.New(uncertainRemoval(name, source, target, trashInfo))
 	}
-	actual, sourceErr := directoryIdentity(source)
+	actual, sourceErr := directoryIdentityFor(source, expected)
 	if !inFlight && target == "" && trashInfo == "" && sourceErr == nil && actual == expected {
 		_, err := s.db.Exec(`DELETE FROM pending_removal WHERE singleton=1`)
 		return err
 	}
 	if target != "" && errors.Is(sourceErr, os.ErrNotExist) {
-		trashed, err := directoryIdentity(target)
+		trashed, err := directoryIdentityFor(target, expected)
 		if err == nil && trashed == expected {
 			if receiptErr := syncTrashInfo(target, trashInfo); receiptErr != nil {
 				return fmt.Errorf("%s: %w", uncertainRemoval(name, source, target, trashInfo), receiptErr)
@@ -179,7 +179,7 @@ func (s *store) inspectRemoval(name string, trustLegacy bool) (removalSnapshot, 
 	if err != nil {
 		return snap, err
 	}
-	actual, err := directoryIdentity(snap.project.Location)
+	actual, err := directoryIdentityFor(snap.project.Location, recorded)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
 		return snap, err
@@ -268,7 +268,7 @@ func (s *store) revalidateRemoval(snapshot removalSnapshot) error {
 			return fmt.Errorf("removal path changed while awaiting confirmation: %s", snapshot.project.Location)
 		}
 	} else {
-		actual, err := directoryIdentity(snapshot.project.Location)
+		actual, err := directoryIdentityFor(snapshot.project.Location, snapshot.identity)
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removal path changed while awaiting confirmation (files are now missing): %s", snapshot.project.Location)
 		}
@@ -362,7 +362,7 @@ func (s *store) executeRemoval(target removalSnapshot) error {
 			return err
 		}
 	} else {
-		rechecked, err := directoryIdentity(p.Location)
+		rechecked, err := directoryIdentityFor(p.Location, target.identity)
 		if err != nil {
 			return fmt.Errorf("removal path changed: %s; files and tracking unchanged", p.Location)
 		}

@@ -104,8 +104,8 @@ func (s *store) reconcilePromotionWithParents(parents *moveParents) error {
 	if !matches {
 		return fmt.Errorf("uncertain interrupted promotion of %q: %s -> %s; files preserved, mutations blocked (pending evidence in registry); manual investigation required", name, source, target)
 	}
-	sourceID, sourceErr := directoryIdentity(source)
-	targetID, targetErr := directoryIdentity(target)
+	sourceID, sourceErr := directoryIdentityFor(source, expected)
+	targetID, targetErr := directoryIdentityFor(target, expected)
 	if sourceErr == nil && sourceID == expected && errors.Is(targetErr, os.ErrNotExist) {
 		_, err := s.db.Exec(`DELETE FROM pending_promotion WHERE singleton=1`)
 		return err
@@ -149,7 +149,7 @@ func (s *store) promotionTarget(source, target string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("promotion requires an existing destination parent: %w", err)
 	}
-	if _, err := directoryIdentity(parent); err != nil {
+	if _, err := readDirectoryIdentity(parent, false); err != nil {
 		return "", err
 	}
 	target = filepath.Join(parent, finalName)
@@ -164,7 +164,7 @@ func (s *store) promotionTarget(source, target string) (string, error) {
 		}
 		for _, dirPath := range dirPaths {
 			if len(dirPath.missing) == 0 {
-				if _, err := directoryIdentity(dirPath.path); err != nil {
+				if _, err := readDirectoryIdentity(dirPath.path, false); err != nil {
 					return "", err
 				}
 			}
@@ -190,7 +190,7 @@ func verifyPromotionSource(p project, trustLegacy bool) (directoryID, error) {
 	if err != nil {
 		return directoryID{}, err
 	}
-	actual, err := directoryIdentity(p.Location)
+	actual, err := directoryIdentityFor(p.Location, recorded)
 	if err != nil {
 		return directoryID{}, fmt.Errorf("promotion source %s: %w", p.Location, err)
 	}
@@ -228,11 +228,15 @@ func (s *store) promote(name, target string, trustLegacy bool) (project, error) 
 	if err != nil {
 		return p, err
 	}
-	parentID, err := directoryIdentity(filepath.Dir(target))
+	sourceMount, err := readDirectoryIdentity(p.Location, false)
+	if err != nil {
+		return p, fmt.Errorf("promotion source %s: %w", p.Location, err)
+	}
+	parentMount, err := readDirectoryIdentity(filepath.Dir(target), false)
 	if err != nil {
 		return p, err
 	}
-	if identity.device != parentID.device {
+	if sourceMount.device != parentMount.device {
 		return p, fmt.Errorf("cross-filesystem promotion is not supported: %s -> %s", p.Location, target)
 	}
 	// Open and validate syncing of both parent directories before committing
@@ -242,7 +246,7 @@ func (s *store) promote(name, target string, trustLegacy bool) (project, error) 
 		return p, err
 	}
 	defer parents.close()
-	actual, err := directoryIdentity(p.Location)
+	actual, err := directoryIdentityFor(p.Location, identity)
 	if err != nil {
 		return p, fmt.Errorf("promotion source %s: %w", p.Location, err)
 	}
